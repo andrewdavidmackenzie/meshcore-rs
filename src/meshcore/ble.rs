@@ -159,9 +159,10 @@ impl MeshCore {
         Ok((meshcore, rx, tx_char))
     }
 
-    /// Given a peripheral's name or mac address (as a &str formatted thus
-    /// "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}" using BDAddr.to_string()),
-    /// return the [Peripheral] struct
+    /// Given a peripheral's name, its mac address (as a &str formatted thus
+    /// "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}" using BDAddr.to_string()) or
+    /// its btleplug id (`PeripheralId::to_string()`), return the [Peripheral]
+    /// struct
     ///
     /// The adapter's known peripherals are checked before a scan starts, since
     /// one the host has already seen may not be reported as discovered again.
@@ -204,7 +205,7 @@ impl MeshCore {
                     if let CentralEvent::DeviceDiscovered(id) = event {
                         if let Ok(peripheral) = adapter.peripheral(&id).await {
                             let props = peripheral.properties().await.ok().flatten();
-                            if is_target(props, target_name_or_mac) {
+                            if is_target(&id.to_string(), props, target_name_or_mac) {
                                 return Some(peripheral);
                             }
                         }
@@ -225,7 +226,9 @@ impl MeshCore {
         target_peripheral.ok_or_else(|| Error::connection("MeshCore device not found"))
     }
 
-    /// This method connects to a MeshCore radio by BTLE device name
+    /// This method connects to a MeshCore radio by BTLE device name, mac
+    /// address or btleplug peripheral id. Only the id tells apart two radios
+    /// with one name on macOS and iOS, where the address is all zeros
     pub async fn ble_connect(name: &str) -> crate::Result<MeshCore> {
         let peripheral = Self::find_peripheral(name).await?;
 
@@ -325,6 +328,9 @@ trait AdvertisesProperties {
     // a trait cannot promise.
     #[allow(clippy::manual_async_fn)]
     fn advertised_properties(&self) -> impl Future<Output = Option<PeripheralProperties>> + Send;
+
+    /// The peripheral's btleplug id, as `PeripheralId::to_string()` gives it
+    fn id_string(&self) -> String;
 }
 
 impl AdvertisesProperties for Peripheral {
@@ -332,10 +338,14 @@ impl AdvertisesProperties for Peripheral {
     fn advertised_properties(&self) -> impl Future<Output = Option<PeripheralProperties>> + Send {
         async { self.properties().await.ok().flatten() }
     }
+
+    fn id_string(&self) -> String {
+        self.id().to_string()
+    }
 }
 
-/// The first peripheral in `peripherals` whose advertised name or MAC address
-/// is `target_name_or_mac`, in the order given — the adapter's known
+/// The first peripheral in `peripherals` whose advertised name, MAC address
+/// or id is `target_name_or_mac`, in the order given — the adapter's known
 /// peripherals first, so one the host has already seen is returned without a
 /// scan
 async fn first_matching<P: AdvertisesProperties>(
@@ -343,19 +353,21 @@ async fn first_matching<P: AdvertisesProperties>(
     target_name_or_mac: &str,
 ) -> Option<P> {
     for peripheral in peripherals {
-        if is_target(peripheral.advertised_properties().await, target_name_or_mac) {
+        let props = peripheral.advertised_properties().await;
+        if is_target(&peripheral.id_string(), props, target_name_or_mac) {
             return Some(peripheral);
         }
     }
     None
 }
 
-/// Whether a peripheral's local name or MAC address is `target_name_or_mac`
-fn is_target(props: Option<PeripheralProperties>, target_name_or_mac: &str) -> bool {
-    props.is_some_and(|props| {
-        props.local_name.as_deref() == Some(target_name_or_mac)
-            || props.address.to_string() == target_name_or_mac
-    })
+/// Whether a peripheral's id, local name or MAC address is `target_name_or_mac`
+fn is_target(id: &str, props: Option<PeripheralProperties>, target_name_or_mac: &str) -> bool {
+    id == target_name_or_mac
+        || props.is_some_and(|props| {
+            props.local_name.as_deref() == Some(target_name_or_mac)
+                || props.address.to_string() == target_name_or_mac
+        })
 }
 
 #[cfg(test)]
@@ -364,16 +376,18 @@ mod tests {
     use btleplug::api::BDAddr;
 
     #[test]
-    fn test_is_target_matches_the_name_or_the_mac() {
+    fn test_is_target_matches_the_name_the_mac_or_the_id() {
         let props = PeripheralProperties {
             address: BDAddr::from([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]),
             local_name: Some("MeshCore-Node".to_string()),
             ..Default::default()
         };
-        assert!(is_target(Some(props.clone()), "MeshCore-Node"));
-        assert!(is_target(Some(props.clone()), "AA:BB:CC:DD:EE:FF"));
-        assert!(!is_target(Some(props), "MeshCore-Other"));
-        assert!(!is_target(None, "MeshCore-Node"));
+        assert!(is_target("id-1", Some(props.clone()), "MeshCore-Node"));
+        assert!(is_target("id-1", Some(props.clone()), "AA:BB:CC:DD:EE:FF"));
+        assert!(is_target("id-1", Some(props.clone()), "id-1"));
+        assert!(is_target("id-1", None, "id-1"));
+        assert!(!is_target("id-1", Some(props), "MeshCore-Other"));
+        assert!(!is_target("id-1", None, "MeshCore-Node"));
     }
 
     /// A peripheral that advertises fixed properties, standing in for a real
@@ -391,6 +405,10 @@ mod tests {
             &self,
         ) -> impl Future<Output = Option<PeripheralProperties>> + Send {
             async { self.props.clone() }
+        }
+
+        fn id_string(&self) -> String {
+            format!("id-{}", self.n)
         }
     }
 
@@ -428,6 +446,16 @@ mod tests {
         let matched = first_matching(vec![target], "AA:BB:CC:DD:EE:FF").await;
 
         assert_eq!(matched.unwrap().n, 1);
+    }
+
+    #[tokio::test]
+    async fn first_matching_tells_two_peripherals_with_one_name_apart_by_id() {
+        let first = fake(1, Some("MeshCore-Node"), [0; 6]);
+        let second = fake(2, Some("MeshCore-Node"), [0; 6]);
+
+        let matched = first_matching(vec![first, second], "id-2").await;
+
+        assert_eq!(matched.unwrap().n, 2);
     }
 
     #[tokio::test]
