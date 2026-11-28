@@ -18,6 +18,10 @@ const MESHCORE_SERVICE_UUID: Uuid = Uuid::from_u128(0x6e400001_b5a3_f393_e0a9_e5
 const MESHCORE_TX_CHAR_UUID: Uuid = Uuid::from_u128(0x6e400002_b5a3_f393_e0a9_e50e24dcca9e);
 const MESHCORE_RX_CHAR_UUID: Uuid = Uuid::from_u128(0x6e400003_b5a3_f393_e0a9_e50e24dcca9e);
 
+/// How long [MeshCore::find_peripheral] scans for a peripheral the adapter does
+/// not already know
+const PERIPHERAL_SCAN_TIMEOUT: Duration = Duration::from_secs(6);
+
 impl MeshCore {
     /// Find MeshCore radios on BTLE upto the time specified by `scan_duration` and return their names
     pub async fn ble_discover(scan_duration: Duration) -> crate::Result<Vec<String>> {
@@ -199,7 +203,7 @@ impl MeshCore {
             .map_err(|e| Error::connection(format!("Failed to start BLE scan: {}", e)))?;
 
         let target_peripheral: Option<Peripheral> = {
-            let timeout = tokio::time::timeout(Duration::from_secs(2), async {
+            let timeout = tokio::time::timeout(PERIPHERAL_SCAN_TIMEOUT, async {
                 while let Some(event) = events.next().await {
                     if let CentralEvent::DeviceDiscovered(id) = event {
                         if let Ok(peripheral) = adapter.peripheral(&id).await {
