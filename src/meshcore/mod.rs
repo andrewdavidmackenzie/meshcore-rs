@@ -421,6 +421,12 @@ pub async fn read_task<R>(
                     }
 
                     let len = u16::from_le_bytes([buffer[1], buffer[2]]) as usize;
+                    // A start byte in text the radio printed: no frame is this long
+                    if len > crate::MAX_FRAME_LEN {
+                        use bytes::Buf;
+                        buffer.advance(1);
+                        continue;
+                    }
                     if buffer.len() < 3 + len {
                         break;
                     }
@@ -1243,6 +1249,33 @@ mod tests {
         let result = ok_event.await;
         assert!(result.is_some());
         assert_eq!(result.unwrap().event_type, EventType::Ok);
+    }
+
+    #[tokio::test]
+    async fn test_read_task_text_with_a_start_byte_before_valid_frame() {
+        let dispatcher = Arc::new(EventDispatcher::new());
+        let reader = Arc::new(MessageReader::new(dispatcher.clone()));
+        let connected = Arc::new(RwLock::new(true));
+
+        // A prompt whose '>' reads as a header with a length of 0x6820
+        let mut data = b"> help\r\n".to_vec();
+        data.extend_from_slice(&[FRAME_START, 0x01, 0x00, 0x00]); // PacketType::Ok
+
+        let stream = MockStream::new(data);
+        let (read_half, _write_half) = tokio::io::split(stream);
+
+        let ok_event =
+            dispatcher.wait_for_event(Some(EventType::Ok), HashMap::new(), Duration::from_secs(2));
+
+        let dispatcher_clone = dispatcher.clone();
+        tokio::spawn(async move {
+            read_task(read_half, reader, connected, dispatcher_clone).await;
+        });
+
+        assert_eq!(
+            ok_event.await.map(|event| event.event_type),
+            Some(EventType::Ok)
+        );
     }
 
     #[tokio::test]

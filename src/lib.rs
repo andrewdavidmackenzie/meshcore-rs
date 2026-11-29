@@ -91,6 +91,8 @@ pub const CHANNEL_INFO_LEN: usize = 1 + CHANNEL_NAME_LEN + CHANNEL_SECRET_LEN;
 pub const MAX_CHANNEL_DATA_LEN: usize = 163;
 /// The most bytes a route may occupy (`MAX_PATH_SIZE` in the firmware)
 pub const MAX_PATH_LEN: usize = 64;
+/// The most bytes a frame may carry after its three-byte header (`MAX_FRAME_SIZE` in the firmware)
+pub const MAX_FRAME_LEN: usize = 176;
 /// The most bytes an application name may occupy in `CMD_APP_START`
 /// (`MAX_FRAME_SIZE` in the firmware, less the eight-byte header the name
 /// follows). The firmware null-terminates what it reads into a buffer one byte
