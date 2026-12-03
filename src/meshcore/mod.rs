@@ -279,10 +279,12 @@ impl MeshCore {
     pub async fn disconnect(&self) -> Result<()> {
         *self.connected.write().await = false;
 
-        // Abort all background tasks
-        let mut tasks = self.tasks.lock().await;
-        for task in tasks.drain(..) {
+        // Abort the background tasks and wait for each to end, so the
+        // transport they own is closed by the time this returns
+        let tasks: Vec<_> = self.tasks.lock().await.drain(..).collect();
+        for task in tasks {
             task.abort();
+            let _ = task.await;
         }
 
         // Close the link, which the Bluetooth stack may keep up after the
@@ -754,6 +756,36 @@ mod tests {
 
         // Tasks vec should be drained
         assert!(mc.tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_disconnect_waits_for_tasks_to_end() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Stands in for a read or write task parked on the transport half it owns
+        struct ParkedTask(Arc<AtomicBool>);
+        impl Future for ParkedTask {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                Poll::Pending
+            }
+        }
+        impl Drop for ParkedTask {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mc = create_test_meshcore();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(ParkedTask(dropped.clone()));
+        mc.tasks.lock().await.push(handle);
+        tokio::task::yield_now().await;
+
+        mc.disconnect().await.unwrap();
+
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     // ========== set_default_timeout test ==========
