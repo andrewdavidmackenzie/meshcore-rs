@@ -10,8 +10,8 @@ use crate::packets::BinaryReqType;
 use crate::parsing::{hex_decode, hex_encode, to_microdegrees};
 use crate::reader::MessageReader;
 use crate::{
-    Error, PublicKey, Result, CHANNEL_NAME_LEN, CHANNEL_SECRET_LEN, MAX_APP_NAME_LEN,
-    MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
+    Error, PublicKey, Result, CHANNEL_NAME_LEN, CHANNEL_SECRET_LEN, CMD_APP_START_HEADER_LEN,
+    MAX_APP_NAME_LEN, MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
 };
 
 /// Default command timeout
@@ -219,7 +219,7 @@ fn appstart_frame(name: &str) -> Vec<u8> {
     let name = name.trim();
     let fits = name.floor_char_boundary(MAX_APP_NAME_LEN);
 
-    let mut frame = vec![0u8; 8];
+    let mut frame = vec![0u8; CMD_APP_START_HEADER_LEN];
     frame[0] = CMD_APP_START;
     frame.extend_from_slice(&name.as_bytes()[..fits]);
     frame
