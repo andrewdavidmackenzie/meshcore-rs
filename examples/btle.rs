@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let meshcore = MeshCore::ble_connect(radios.first().unwrap()).await?;
+    let meshcore = MeshCore::ble_connect(radios.first().unwrap(), None).await?;
 
     println!("Connected via BLE!");
 

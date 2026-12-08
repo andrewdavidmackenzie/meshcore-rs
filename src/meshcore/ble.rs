@@ -18,6 +18,10 @@ const MESHCORE_SERVICE_UUID: Uuid = Uuid::from_u128(0x6e400001_b5a3_f393_e0a9_e5
 const MESHCORE_TX_CHAR_UUID: Uuid = Uuid::from_u128(0x6e400002_b5a3_f393_e0a9_e50e24dcca9e);
 const MESHCORE_RX_CHAR_UUID: Uuid = Uuid::from_u128(0x6e400003_b5a3_f393_e0a9_e50e24dcca9e);
 
+/// How long [MeshCore::find_peripheral] scans for a peripheral the adapter does
+/// not already know
+const PERIPHERAL_SCAN_TIMEOUT: Duration = Duration::from_secs(6);
+
 impl MeshCore {
     /// Find MeshCore radios on BTLE upto the time specified by `scan_duration` and return their names
     pub async fn ble_discover(scan_duration: Duration) -> crate::Result<Vec<String>> {
@@ -165,7 +169,10 @@ impl MeshCore {
     ///
     /// The adapter's known peripherals are checked before a scan starts, since
     /// one the host has already seen may not be reported as discovered again.
-    async fn find_peripheral(target_name_or_mac: &str) -> crate::Result<Peripheral> {
+    async fn find_peripheral(
+        target_name_or_mac: &str,
+        peripheral_scan_timeout: Duration,
+    ) -> crate::Result<Peripheral> {
         let manager = Manager::new()
             .await
             .map_err(|e| Error::connection(format!("Failed to create BLE manager: {}", e)))?;
@@ -199,7 +206,7 @@ impl MeshCore {
             .map_err(|e| Error::connection(format!("Failed to start BLE scan: {}", e)))?;
 
         let target_peripheral: Option<Peripheral> = {
-            let timeout = tokio::time::timeout(Duration::from_secs(2), async {
+            let timeout = scan_timeout(peripheral_scan_timeout, async {
                 while let Some(event) = events.next().await {
                     if let CentralEvent::DeviceDiscovered(id) = event {
                         if let Ok(peripheral) = adapter.peripheral(&id).await {
@@ -226,8 +233,14 @@ impl MeshCore {
     }
 
     /// This method connects to a MeshCore radio by BTLE device name
-    pub async fn ble_connect(name: &str) -> crate::Result<MeshCore> {
-        let peripheral = Self::find_peripheral(name).await?;
+    /// `peripheral_scan_timeout` an optional timeout for how long [MeshCore::find_peripheral]
+    /// scans for a peripheral the adapter does not already know
+    pub async fn ble_connect(
+        name: &str,
+        peripheral_scan_timeout: Option<Duration>,
+    ) -> crate::Result<MeshCore> {
+        let timeout = peripheral_scan_timeout.unwrap_or(PERIPHERAL_SCAN_TIMEOUT);
+        let peripheral = Self::find_peripheral(name, timeout).await?;
 
         // Clone peripheral for tasks
         let peripheral_write = peripheral.clone();
@@ -358,6 +371,13 @@ fn is_target(props: Option<PeripheralProperties>, target_name_or_mac: &str) -> b
     })
 }
 
+/// The [tokio::time::timeout] over a scan for a peripheral the adapter does
+/// not already know: the scan's outcome, or an error when the window elapsed
+/// first
+fn scan_timeout<F: Future>(peripheral_scan_timeout: Duration, scan: F) -> tokio::time::Timeout<F> {
+    tokio::time::timeout(peripheral_scan_timeout, scan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +470,26 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn scan_timeout_gives_up_when_the_window_elapses() {
+        let found = scan_timeout(Duration::from_millis(10), futures::future::pending::<()>()).await;
+
+        assert!(found.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_timeout_holds_for_a_first_advert_late_in_the_window() {
+        // The slowest first advert measured was 2.761 s: past the 2 s window
+        // this scan window replaces, within the 6 s one
+        let first_advert = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            "the peripheral"
+        };
+
+        let found = scan_timeout(PERIPHERAL_SCAN_TIMEOUT, first_advert).await;
+
+        assert_eq!(found.unwrap(), "the peripheral");
     }
 }
