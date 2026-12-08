@@ -46,7 +46,7 @@
 //!     println!("Found devices: {:?}", devices);
 //!
 //!     // Connect to a specific device by name
-//!     let meshcore = MeshCore::ble_connect("MyDevice").await?;
+//!     let meshcore = MeshCore::ble_connect("MyDevice", Some(Duration::from_secs(5))).await?;
 //!
 //!     // Get device info
 //!     let info = meshcore

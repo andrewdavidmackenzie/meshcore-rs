@@ -114,7 +114,7 @@ async fn connect_tcp(_host: &str, _port: u16) -> Result<MeshCore, Box<dyn std::e
 #[cfg(feature = "ble")]
 async fn connect_ble(name: &str) -> Result<MeshCore, Box<dyn std::error::Error>> {
     println!("Connecting via BLE to {name}...");
-    Ok(MeshCore::ble_connect(name).await?)
+    Ok(MeshCore::ble_connect(name, None).await?)
 }
 #[cfg(not(feature = "ble"))]
 async fn connect_ble(_name: &str) -> Result<MeshCore, Box<dyn std::error::Error>> {
