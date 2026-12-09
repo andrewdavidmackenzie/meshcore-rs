@@ -91,11 +91,14 @@ pub const CHANNEL_INFO_LEN: usize = 1 + CHANNEL_NAME_LEN + CHANNEL_SECRET_LEN;
 pub const MAX_CHANNEL_DATA_LEN: usize = 163;
 /// The most bytes a route may occupy (`MAX_PATH_SIZE` in the firmware)
 pub const MAX_PATH_LEN: usize = 64;
-/// The most bytes an application name may occupy in `CMD_APP_START`
-/// (`MAX_FRAME_SIZE` in the firmware, less the eight-byte header the name
-/// follows). The firmware null-terminates what it reads into a buffer one byte
-/// longer than a frame, so a name filling the frame exactly is still safe.
-pub const MAX_APP_NAME_LEN: usize = 168;
+/// The most bytes a frame may carry after its three-byte header (`MAX_FRAME_SIZE` in the firmware)
+pub const MAX_FRAME_LEN: usize = 176;
+/// The command byte and seven reserved bytes that precede the application
+/// name in a `CMD_APP_START` frame
+const CMD_APP_START_HEADER_LEN: usize = 8;
+/// The most bytes an application name may occupy in `CMD_APP_START`; the
+/// firmware null-terminates it into a buffer one byte longer than a frame
+pub const MAX_APP_NAME_LEN: usize = MAX_FRAME_LEN - CMD_APP_START_HEADER_LEN;
 
 // Auto-add-contacts config bits (`CommandHandler::get_autoadd_config`/
 // `set_autoadd_config`'s `config` byte). Matches firmware's
