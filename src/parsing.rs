@@ -337,7 +337,7 @@ pub fn parse_self_info(data: &[u8]) -> Result<SelfInfo> {
             read_string(
                 data,
                 SELF_INFO_NAME_OFFSET,
-                data.len() - SELF_INFO_NAME_OFFSET, // jonesy:allow(overflow) -- checked > NAME_OFFSET
+                data.len().checked_sub(SELF_INFO_NAME_OFFSET).unwrap_or(0),
             )
         } else {
             String::new()
