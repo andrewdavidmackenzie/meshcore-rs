@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::packets::{PayloadType, RouteType};
+use crate::parsing::PathByte;
 use crate::{DeviceError, Error, PublicKey, CHANNEL_SECRET_LEN, PUBLIC_KEY_LEN};
 
 /// Event types emitted by MeshCore
@@ -26,6 +27,9 @@ pub enum EventType {
     Contacts,
     NewContact,
     NextContact,
+    AdvertPath,
+    ContactDeleted,
+    ContactsFull,
 
     // Device info events
     SelfInfo,
@@ -78,7 +82,6 @@ pub enum EventType {
     // Control
     ControlData,
     DiscoverResponse,
-    AdvertResponse,
 
     // Unknown
     Unknown,
@@ -99,6 +102,10 @@ pub enum EventPayload {
     Contacts(Vec<Contact>),
     /// Single contact
     Contact(Contact),
+    /// The path a contact's last advert arrived by
+    AdvertPath(AdvertPathData),
+    /// A contact the radio removed to make room for a new one
+    ContactDeleted { public_key: PublicKey },
     /// Self-info
     SelfInfo(SelfInfo),
     /// Device info
@@ -153,8 +160,6 @@ pub enum EventPayload {
     DiscoverResponse(Vec<DiscoverEntry>),
     /// Path discovery response
     PathDiscoveryResponse(PathDiscoveryResponseData),
-    /// Advert response
-    AdvertResponse(AdvertResponseData),
     /// Stats data
     Stats(StatsData),
     /// AutoAdd config
@@ -340,8 +345,8 @@ impl BatteryInfo {
 pub struct ContactMessage {
     /// Sender public key prefix (6 bytes)
     pub sender_prefix: [u8; 6],
-    /// Path length
-    pub path_len: u8,
+    /// The packet's path byte; `PathByte::UNKNOWN` when it arrived direct
+    pub path_byte: PathByte,
     /// Text type (0 = plain, 2 = signed)
     pub txt_type: u8,
     /// Sender timestamp
@@ -376,8 +381,8 @@ impl ContactMessage {
 pub struct ChannelMessage {
     /// Channel index
     pub channel_idx: u8,
-    /// Path length
-    pub path_len: u8,
+    /// The packet's path byte; `PathByte::UNKNOWN` when it arrived direct
+    pub path_byte: PathByte,
     /// Text type (0 = plain)
     pub txt_type: u8,
     /// Sender timestamp
@@ -405,8 +410,8 @@ impl ChannelMessage {
 pub struct ChannelData {
     /// Channel index
     pub channel_idx: u8,
-    /// Flood path length, or 0xFF for a direct packet
-    pub path_len: u8,
+    /// The packet's path byte; `PathByte::UNKNOWN` for a direct packet
+    pub path_byte: PathByte,
     /// Application identifier (`docs/number_allocations.md` in the firmware repo)
     pub data_type: u16,
     /// The datagram
@@ -622,27 +627,17 @@ pub struct PathDiscoveryResponseData {
     pub in_path: Vec<u8>,
 }
 
-/// Advertisement response data
+/// The path a contact's last advert arrived by, from the radio's recent-advert table
 #[derive(Debug, Clone)]
-pub struct AdvertResponseData {
-    /// Tag
-    pub tag: [u8; 4],
-    /// Public key
-    pub pubkey: PublicKey,
-    /// Advertisement type
-    pub adv_type: u8,
-    /// Node name
-    pub node_name: String,
-    /// Timestamp
-    pub timestamp: u32,
-    /// Flags
-    pub flags: u8,
-    /// Latitude (optional)
-    pub lat: Option<i32>,
-    /// Longitude (optional)
-    pub lon: Option<i32>,
-    /// Node description (optional)
-    pub node_desc: Option<String>,
+pub struct AdvertPathData {
+    /// When the radio heard the advert, by its clock
+    pub recv_timestamp: u32,
+    /// Path length (number of hops)
+    pub path_len: u8,
+    /// Path hash size (bytes per hop hash, 1-4)
+    pub path_hash_len: u8,
+    /// Path hashes, in wire order
+    pub path: Vec<u8>,
 }
 
 /// Stats data
@@ -1075,6 +1070,7 @@ impl Default for EventDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{PAUSE, TIMEOUT};
     use std::assert_matches;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1273,7 +1269,7 @@ mod tests {
         assert_eq!(result.unwrap().event_type, EventType::Ok);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_subscribe() {
         let dispatcher = Arc::new(EventDispatcher::new());
         let call_count = Arc::new(AtomicUsize::new(0));
@@ -1288,12 +1284,12 @@ mod tests {
         dispatcher.emit(MeshCoreEvent::ok()).await;
 
         // Give time for callback to execute
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(PAUSE).await;
 
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_subscribe_with_filter() {
         let dispatcher = Arc::new(EventDispatcher::new());
         let call_count = Arc::new(AtomicUsize::new(0));
@@ -1324,12 +1320,12 @@ mod tests {
             )
             .await;
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(PAUSE).await;
 
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_unsubscribe() {
         let dispatcher = Arc::new(EventDispatcher::new());
         let call_count = Arc::new(AtomicUsize::new(0));
@@ -1343,7 +1339,7 @@ mod tests {
 
         // First emit should trigger
         dispatcher.emit(MeshCoreEvent::ok()).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(PAUSE).await;
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
         // Unsubscribe
@@ -1351,40 +1347,36 @@ mod tests {
 
         // This call to emit() should process unsubscription
         dispatcher.emit(MeshCoreEvent::ok()).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(PAUSE).await;
 
         // Third emit should NOT trigger (unsubscribed)
         dispatcher.emit(MeshCoreEvent::ok()).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(PAUSE).await;
 
         // Should still be 2 (second emit counted, third did not)
         assert!(call_count.load(Ordering::SeqCst) <= 2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_wait_for_event() {
         let dispatcher = Arc::new(EventDispatcher::new());
         let dispatcher_clone = dispatcher.clone();
 
         // Spawn a task that emits after a short delay
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher_clone.emit(MeshCoreEvent::ok()).await;
         });
 
         let result = dispatcher
-            .wait_for_event(
-                Some(EventType::Ok),
-                HashMap::new(),
-                Duration::from_millis(100),
-            )
+            .wait_for_event(Some(EventType::Ok), HashMap::new(), TIMEOUT)
             .await;
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().event_type, EventType::Ok);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_wait_for_event_timeout() {
         let dispatcher = EventDispatcher::new();
 
@@ -1399,14 +1391,14 @@ mod tests {
         assert!(result.is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_dispatcher_wait_for_event_with_filter() {
         let dispatcher = Arc::new(EventDispatcher::new());
         let dispatcher_clone = dispatcher.clone();
 
         // Spawn a task that emits events
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(PAUSE).await;
             // First, emit with the wrong filter
             dispatcher_clone
                 .emit(
@@ -1414,7 +1406,7 @@ mod tests {
                         .with_attribute("tag", "wrong"),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(PAUSE).await;
             // Then emit with the correct filter
             dispatcher_clone
                 .emit(
@@ -1428,7 +1420,7 @@ mod tests {
         filters.insert("tag".to_string(), "correct".to_string());
 
         let result = dispatcher
-            .wait_for_event(Some(EventType::Ack), filters, Duration::from_millis(100))
+            .wait_for_event(Some(EventType::Ack), filters, TIMEOUT)
             .await;
 
         assert!(result.is_some());
@@ -1525,7 +1517,7 @@ mod tests {
     fn test_contact_message_clone() {
         let msg = ContactMessage {
             sender_prefix: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
-            path_len: 2,
+            path_byte: PathByte(2),
             txt_type: 1,
             sender_timestamp: 1234567890,
             text: "Hello".to_string(),
@@ -1542,7 +1534,7 @@ mod tests {
     fn test_contact_message_message_id() {
         let msg = ContactMessage {
             sender_prefix: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
-            path_len: 2,
+            path_byte: PathByte(2),
             txt_type: 1,
             sender_timestamp: 0x12345678,
             text: "Hello".to_string(),
@@ -1560,7 +1552,7 @@ mod tests {
     fn test_contact_message_sender_prefix_hex() {
         let msg = ContactMessage {
             sender_prefix: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
-            path_len: 0,
+            path_byte: PathByte(0),
             txt_type: 0,
             sender_timestamp: 0,
             text: "".to_string(),
@@ -1575,7 +1567,7 @@ mod tests {
     fn test_channel_message_clone() {
         let msg = ChannelMessage {
             channel_idx: 5,
-            path_len: 1,
+            path_byte: PathByte(1),
             txt_type: 0,
             sender_timestamp: 1234567890,
             text: "Channel msg".to_string(),
@@ -1591,7 +1583,7 @@ mod tests {
     fn test_channel_message_message_id() {
         let msg = ChannelMessage {
             channel_idx: 5,
-            path_len: 1,
+            path_byte: PathByte(1),
             txt_type: 0,
             sender_timestamp: 0x12345678,
             text: "".to_string(),

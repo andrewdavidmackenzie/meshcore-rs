@@ -11,7 +11,7 @@ use crate::parsing::{hex_decode, hex_encode, to_microdegrees};
 use crate::reader::MessageReader;
 use crate::{
     DeviceError, Error, PublicKey, Result, CHANNEL_NAME_LEN, CHANNEL_SECRET_LEN,
-    MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
+    CMD_APP_START_HEADER_LEN, MAX_APP_NAME_LEN, MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
 };
 
 /// Default command timeout
@@ -62,6 +62,7 @@ const CMD_SIGN_FINISH: u8 = 35;
 const CMD_SET_OTHER_PARAMS: u8 = 38;
 const CMD_GET_CUSTOM_VARS: u8 = 40;
 const CMD_SET_CUSTOM_VAR: u8 = 41;
+const CMD_GET_ADVERT_PATH: u8 = 42;
 const CMD_SEND_BINARY_REQ: u8 = 50;
 const CMD_FACTORY_RESET: u8 = 51;
 const CMD_PATH_DISCOVERY: u8 = 52;
@@ -75,6 +76,8 @@ const CMD_SEND_CHANNEL_DATA: u8 = 62;
 
 /// `path_len` value asking the firmware to flood rather than follow a path (`OUT_PATH_UNKNOWN`).
 const PATH_LEN_FLOOD: u8 = 0xFF;
+/// The byte after `CMD_GET_ADVERT_PATH`, reserved by the firmware
+const ADVERT_PATH_RESERVED: u8 = 0;
 /// A telemetry mode is a two-bit field of the byte `set_other_params` packs
 const TELEMETRY_MODE_MAX: u8 = 0b11;
 
@@ -207,6 +210,21 @@ fn device_error<T>(payload: EventPayload) -> Result<T> {
     }
 }
 
+/// Build the APPSTART frame: the command byte, seven reserved bytes the
+/// firmware ignores, and then the name of whatever is connecting
+///
+/// A name too long for the frame is cut on a character boundary, so that what
+/// the radio reads is still a string.
+fn appstart_frame(name: &str) -> Vec<u8> {
+    let name = name.trim();
+    let fits = name.floor_char_boundary(MAX_APP_NAME_LEN);
+
+    let mut frame = vec![0u8; CMD_APP_START_HEADER_LEN];
+    frame[0] = CMD_APP_START;
+    frame.extend_from_slice(&name.as_bytes()[..fits]);
+    frame
+}
+
 impl CommandHandler {
     /// Create a new command handler
     pub fn new(
@@ -281,18 +299,20 @@ impl CommandHandler {
     /// Send raw data and wait for `Ok` or `Error`, turning `Error` into
     /// `Error::Device`
     async fn send_checked(&self, data: &[u8]) -> Result<MeshCoreEvent> {
+        self.send_expecting(data, EventType::Ok).await
+    }
+
+    /// Send raw data and wait for `expected` or `Error`, turning `Error` into
+    /// `Error::Device`
+    async fn send_expecting(&self, data: &[u8], expected: EventType) -> Result<MeshCoreEvent> {
         let event = self
-            .send_multi(
-                data,
-                &[EventType::Ok, EventType::Error],
-                self.default_timeout,
-            )
+            .send_multi(data, &[expected, EventType::Error], self.default_timeout)
             .await?;
 
-        if event.event_type == EventType::Ok {
-            return Ok(event);
+        if event.event_type == EventType::Error {
+            return device_error(event.payload);
         }
-        device_error(event.payload)
+        Ok(event)
     }
 
     /// Wait for a specific event
@@ -349,29 +369,36 @@ impl CommandHandler {
 
     // ========== Device Commands ==========
 
-    /// Send APPSTART command to initialise connection
+    /// Send APPSTART command to initialise connection, named as the crate
     ///
-    /// Format: [CMD_APP_START=0x01][reserved: 7 bytes][app_name: "mccli"]
+    /// Format: [CMD_APP_START=0x01][reserved: 7 bytes][app_name]
+    ///
+    /// Use [`send_appstart_as`] to name the application being connected on
+    /// behalf of, which is the more useful thing for the radio to report.
+    ///
+    /// [`send_appstart_as`]: CommandHandler::send_appstart_as
     pub async fn send_appstart(&self) -> Result<SelfInfo> {
-        // Byte 0: CMD_APP_START (0x01)
-        // Bytes 1-7: reserved (zeros)
-        // Bytes 8+: app name
-        let data = [
-            CMD_APP_START,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x00, // reserved
-            b'm',
-            b'c',
-            b'c',
-            b'l',
-            b'i', // app name TODO review this
-        ];
-        let event = self.send(&data, Some(EventType::SelfInfo)).await?;
+        self.appstart(appstart_frame(env!("CARGO_PKG_NAME"))).await
+    }
+
+    /// Send APPSTART command to initialise connection, named after the
+    /// application making it
+    ///
+    /// The name travels as free text and the firmware only logs it ("App %s
+    /// connected"), which makes it the one place a node operator can tell what
+    /// is talking to their radio. It replaces the crate name rather than being
+    /// added to it: a name given here is the whole of what the radio reports,
+    /// and an empty one leaves the radio with nothing to report.
+    ///
+    /// A name longer than [`MAX_APP_NAME_LEN`] is cut to fit, on a character
+    /// boundary.
+    pub async fn send_appstart_as(&self, app_name: &str) -> Result<SelfInfo> {
+        self.appstart(appstart_frame(app_name)).await
+    }
+
+    /// Send a prepared APPSTART frame and read the radio's answer
+    async fn appstart(&self, frame: Vec<u8>) -> Result<SelfInfo> {
+        let event = self.send(&frame, Some(EventType::SelfInfo)).await?;
 
         match event.payload {
             EventPayload::SelfInfo(info) => Ok(info),
@@ -592,10 +619,12 @@ impl CommandHandler {
 
     /// Get channel info
     ///
+    /// An index past the radio's channels is `Err(Error::Device(_))`.
+    ///
     /// Format: [CMD_GET_CHANNEL=0x1F][channel_idx: u8]
     pub async fn get_channel(&self, channel_idx: u8) -> Result<ChannelInfoData> {
         let data = [CMD_GET_CHANNEL, channel_idx];
-        let event = self.send(&data, Some(EventType::ChannelInfo)).await?;
+        let event = self.send_expecting(&data, EventType::ChannelInfo).await?;
 
         match event.payload {
             EventPayload::ChannelInfo(info) => Ok(info),
@@ -932,6 +961,29 @@ impl CommandHandler {
         Ok(contact)
     }
 
+    /// Get the path a contact's last advert arrived by, from the radio's recent-advert table
+    ///
+    /// Format: [CMD_GET_ADVERT_PATH=0x2A][reserved: u8][pubkey: 32]
+    pub async fn get_advert_path(&self, public_key: &PublicKey) -> Result<AdvertPathData> {
+        let mut data = vec![CMD_GET_ADVERT_PATH, ADVERT_PATH_RESERVED];
+        data.extend_from_slice(public_key);
+        let event = self
+            .send_multi(
+                &data,
+                &[EventType::AdvertPath, EventType::Error],
+                self.default_timeout,
+            )
+            .await?;
+
+        if event.event_type == EventType::Error {
+            return device_error(event.payload);
+        }
+        let EventPayload::AdvertPath(path) = event.payload else {
+            return Err(Error::protocol("Unexpected response to get advert path"));
+        };
+        Ok(path)
+    }
+
     /// Add or update a contact
     ///
     /// Format: [CMD_ADD_UPDATE_CONTACT=0x09][pubkey: 32][type: u8][flags: u8][path_len: u8][path: 64][name: 32][timestamp: u32][lat: i32][lon: i32]
@@ -997,6 +1049,8 @@ impl CommandHandler {
 
     /// Export contact as URI
     ///
+    /// A contact the radio does not hold is `Err(Error::Device(_))`.
+    ///
     /// Format: [CMD_EXPORT_CONTACT=0x11][pubkey: 32 optional]
     pub async fn export_contact(&self, key: Option<impl Into<Destination>>) -> Result<String> {
         let data = if let Some(k) = key {
@@ -1011,7 +1065,7 @@ impl CommandHandler {
             vec![CMD_EXPORT_CONTACT]
         };
 
-        let event = self.send(&data, Some(EventType::ContactUri)).await?;
+        let event = self.send_expecting(&data, EventType::ContactUri).await?;
 
         match event.payload {
             EventPayload::String(uri) => Ok(uri),
@@ -1169,6 +1223,8 @@ impl CommandHandler {
 
     /// Send login request
     ///
+    /// A contact the radio does not hold is `Err(Error::Device(_))`.
+    ///
     /// Format: [CMD_SEND_LOGIN=0x1A][pubkey: 32][password]
     pub async fn send_login(
         &self,
@@ -1184,7 +1240,7 @@ impl CommandHandler {
         data.extend_from_slice(&pubkey);
         data.extend_from_slice(password.as_bytes());
 
-        let event = self.send(&data, Some(EventType::MsgSent)).await?;
+        let event = self.send_expecting(&data, EventType::MsgSent).await?;
 
         match event.payload {
             EventPayload::MsgSent(info) => Ok(info),
@@ -1212,6 +1268,8 @@ impl CommandHandler {
 
     /// Send a binary request to a contact
     ///
+    /// A contact the radio does not hold is `Err(Error::Device(_))`.
+    ///
     /// Format: [CMD_SEND_BINARY_REQ=0x32][pubkey: 32][req_type]
     /// (Firmware and canonical meshcore_py use pubkey-then-type; see
     /// meshcore_py commands/base.py:244.)
@@ -1229,7 +1287,7 @@ impl CommandHandler {
         data.extend_from_slice(&pubkey);
         data.push(req_type as u8);
 
-        let event = self.send(&data, Some(EventType::MsgSent)).await?;
+        let event = self.send_expecting(&data, EventType::MsgSent).await?;
 
         match event.payload {
             EventPayload::MsgSent(info) => {
@@ -1247,6 +1305,39 @@ impl CommandHandler {
                 Ok(info)
             }
             _ => Err(Error::protocol("Unexpected response to binary request")),
+        }
+    }
+
+    /// Send a room server a keep-alive carrying the client's sync point
+    ///
+    /// Format: [CMD_SEND_BINARY_REQ=0x32][pubkey: 32][KEEP_ALIVE=0x02][sync_since: u32 LE]
+    ///
+    /// The server pushes a client only posts with a timestamp greater than
+    /// its sync point, so [`STOP_PUSHES`] stops every push, and an earlier
+    /// post's timestamp resumes them after that post.
+    ///
+    /// The server takes the sync point only from a keep-alive that arrived
+    /// direct; a `message_type` of 1 means the radio flooded it.
+    pub async fn send_keep_alive(
+        &self,
+        dest: impl Into<Destination>,
+        sync_since: u32,
+    ) -> Result<MsgSentInfo> {
+        let dest: Destination = dest.into();
+        let pubkey = dest
+            .public_key()
+            .ok_or_else(|| Error::invalid_param("Keep-alive requires full 32-byte public key"))?;
+
+        let mut data = vec![CMD_SEND_BINARY_REQ];
+        data.extend_from_slice(&pubkey);
+        data.push(BinaryReqType::KeepAlive as u8);
+        data.extend_from_slice(&sync_since.to_le_bytes());
+
+        let event = self.send_expecting(&data, EventType::MsgSent).await?;
+
+        match event.payload {
+            EventPayload::MsgSent(info) => Ok(info),
+            _ => Err(Error::protocol("Unexpected response to keep-alive")),
         }
     }
 
@@ -1396,7 +1487,7 @@ impl CommandHandler {
         data.push(pubkey_prefix_length);
         data.extend_from_slice(&nonce.to_le_bytes());
 
-        let event = self.send(&data, Some(EventType::MsgSent)).await?;
+        let event = self.send_expecting(&data, EventType::MsgSent).await?;
         let sent = match event.payload {
             EventPayload::MsgSent(info) => info,
             _ => return Err(Error::protocol("Unexpected response to neighbours request")),
@@ -1497,9 +1588,12 @@ impl CommandHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PathByte;
+    use crate::STOP_PUSHES;
     use std::assert_matches;
     use tokio::time::timeout;
 
+    use crate::testing::{PAUSE, TIMEOUT};
     use crate::{
         PacketType, AUTO_ADD_CHAT, AUTO_ADD_OVERWRITE_OLDEST, AUTO_ADD_REPEATER,
         AUTO_ADD_ROOM_SERVER,
@@ -1719,6 +1813,18 @@ mod tests {
         (handler, receiver, dispatcher)
     }
 
+    /// A handler whose radio answers the next command with `ERR_CODE_NOT_FOUND`
+    fn create_refusing_handler() -> CommandHandler {
+        let (handler, mut rx, dispatcher) = create_test_handler();
+        tokio::spawn(async move {
+            rx.recv().await.unwrap();
+            dispatcher
+                .emit(MeshCoreEvent::error(DeviceError::NotFound))
+                .await;
+        });
+        handler
+    }
+
     #[tokio::test]
     async fn test_command_handler_new() {
         let (handler, _rx, _dispatcher) = create_test_handler();
@@ -1732,7 +1838,7 @@ mod tests {
         assert_eq!(handler.default_timeout, Duration::from_secs(10));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_command_handler_send_timeout() {
         let (handler, mut rx, _dispatcher) = create_test_handler();
 
@@ -1772,7 +1878,7 @@ mod tests {
         assert_eq!(result.unwrap().event_type, EventType::Ok);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_command_handler_wait_for_event_timeout() {
         let (handler, _rx, _dispatcher) = create_test_handler();
 
@@ -1787,51 +1893,44 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_command_handler_wait_for_event_success() {
         let (handler, _rx, dispatcher) = create_test_handler();
 
         // Emit an event
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher.emit(MeshCoreEvent::ok()).await;
         });
 
         let result = handler
-            .wait_for_event(
-                Some(EventType::Ok),
-                HashMap::new(),
-                Duration::from_millis(100),
-            )
+            .wait_for_event(Some(EventType::Ok), HashMap::new(), TIMEOUT)
             .await;
 
         assert!(result.is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_command_handler_wait_for_any_event() {
         let (handler, _rx, dispatcher) = create_test_handler();
 
         // Emit an error event
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher
                 .emit(MeshCoreEvent::error(DeviceError::NotFound))
                 .await;
         });
 
         let result = handler
-            .wait_for_any_event(
-                &[EventType::Ok, EventType::Error],
-                Duration::from_millis(100),
-            )
+            .wait_for_any_event(&[EventType::Ok, EventType::Error], TIMEOUT)
             .await;
 
         assert!(result.is_ok());
         assert_eq!(result.unwrap().event_type, EventType::Error);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_command_handler_wait_for_any_event_timeout() {
         let (handler, _rx, _dispatcher) = create_test_handler();
 
@@ -1870,6 +1969,56 @@ mod tests {
         assert_eq!(result.unwrap().event_type, EventType::Error);
     }
 
+    #[test]
+    fn test_appstart_frame_layout() {
+        let frame = appstart_frame("  my-app  ");
+
+        assert_eq!(frame[0], CMD_APP_START);
+        assert_eq!(&frame[1..8], &[0; 7], "reserved bytes");
+        assert_eq!(&frame[8..], b"my-app", "the library adds nothing to it");
+    }
+
+    /// Nothing is added behind the caller's back, so an application that gives
+    /// no name is reported as having none.
+    #[test]
+    fn test_appstart_frame_can_carry_no_name_at_all() {
+        assert_eq!(appstart_frame("   ").len(), 8);
+    }
+
+    /// The firmware reads the name into a frame-sized buffer, so an app with a
+    /// lot to say about itself must not be allowed to overrun it.
+    #[test]
+    fn test_appstart_frame_is_cut_to_fit() {
+        // One byte and then two-byte characters, so that the limit falls in
+        // the middle of one and cutting there would leave the name no longer a
+        // string at all.
+        let frame = appstart_frame(&format!("a{}", "ñ".repeat(MAX_APP_NAME_LEN)));
+
+        let name = std::str::from_utf8(&frame[8..]).expect("whole characters");
+        assert_eq!(name.len(), MAX_APP_NAME_LEN - 1, "half a character dropped");
+    }
+
+    #[tokio::test]
+    async fn test_send_appstart_as_names_the_app() {
+        let (handler, mut rx, dispatcher) = create_test_handler();
+
+        let dispatcher_clone = dispatcher.clone();
+        tokio::spawn(async move {
+            let sent = rx.recv().await.unwrap();
+            assert_eq!(sent[0], CMD_APP_START);
+            assert_eq!(&sent[8..], b"my-app");
+
+            dispatcher_clone
+                .emit(MeshCoreEvent::new(
+                    EventType::SelfInfo,
+                    EventPayload::SelfInfo(SelfInfo::default()),
+                ))
+                .await;
+        });
+
+        assert!(handler.send_appstart_as("my-app").await.is_ok());
+    }
+
     #[tokio::test]
     async fn test_send_appstart_success() {
         let (handler, mut rx, dispatcher) = create_test_handler();
@@ -1879,7 +2028,7 @@ mod tests {
             let sent = rx.recv().await.unwrap();
             // Verify the APPSTART command format
             assert_eq!(sent[0], CMD_APP_START);
-            assert_eq!(&sent[8..13], b"mccli");
+            assert_eq!(&sent[8..], env!("CARGO_PKG_NAME").as_bytes());
 
             // Send SelfInfo response
             let info = SelfInfo {
@@ -2159,10 +2308,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_keep_alive_carries_the_sync_point() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let sent = MsgSentInfo {
+            message_type: 0,
+            expected_ack: [1, 2, 3, 4],
+            suggested_timeout: 3000,
+        };
+        let event = MeshCoreEvent::new(EventType::MsgSent, EventPayload::MsgSent(sent));
+        let frames = answer(rx, dispatcher, event);
+
+        let info = handler
+            .send_keep_alive(&KEY[..], 0x1234_5678)
+            .await
+            .unwrap();
+        drop(handler);
+
+        assert_eq!(info.message_type, 0);
+        assert_eq!(info.expected_ack, [1, 2, 3, 4]);
+        let mut want = vec![CMD_SEND_BINARY_REQ];
+        want.extend_from_slice(&KEY);
+        want.push(BinaryReqType::KeepAlive as u8);
+        want.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(frames.await.unwrap(), vec![want]);
+    }
+
+    #[tokio::test]
+    async fn send_keep_alive_returns_the_error_frame() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::NotFound));
+        let r = handler.send_keep_alive(&KEY[..], STOP_PUSHES).await;
+        assert_matches!(r, Err(Error::Device(m)) if m == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn send_keep_alive_with_prefix_only_errors() {
+        let (handler, _rx, _dispatcher) = create_test_handler();
+        // Only a 6-byte prefix -- not enough for the required 32-byte public key.
+        let r = handler.send_keep_alive(&KEY[..6], 1).await;
+        assert_matches!(r, Err(Error::InvalidParameter(_)));
+    }
+
+    #[tokio::test]
+    async fn send_keep_alive_bad_payload() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let event = MeshCoreEvent::new(EventType::MsgSent, EventPayload::None);
+        let _frames = answer(rx, dispatcher, event);
+        let r = handler.send_keep_alive(&KEY[..], 1).await;
+        assert_matches!(r, Err(Error::Protocol(_)));
+    }
+
+    #[tokio::test]
     async fn get_contact_by_key_wrong_contact() {
         let (handler, rx, dispatcher) = create_test_handler();
         let _frames = answer(rx, dispatcher, next_contact_event());
         let r = handler.get_contact_by_key(&[8; PUBLIC_KEY_LEN]).await;
+        assert_matches!(r, Err(Error::Protocol(_)));
+    }
+
+    fn advert_path_event() -> MeshCoreEvent {
+        let path = AdvertPathData {
+            recv_timestamp: 1_700_000_000,
+            path_len: 2,
+            path_hash_len: 1,
+            path: vec![0x33, 0xAB],
+        };
+        MeshCoreEvent::new(EventType::AdvertPath, EventPayload::AdvertPath(path))
+    }
+
+    #[tokio::test]
+    async fn get_advert_path() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let frames = answer(rx, dispatcher, advert_path_event());
+
+        let got = handler.get_advert_path(&KEY).await.unwrap();
+        drop(handler);
+
+        assert_eq!(got.recv_timestamp, 1_700_000_000);
+        assert_eq!((got.path_len, got.path_hash_len), (2, 1));
+        assert_eq!(got.path, [0x33, 0xAB]);
+        let mut want = vec![CMD_GET_ADVERT_PATH, ADVERT_PATH_RESERVED];
+        want.extend_from_slice(&KEY);
+        assert_eq!(frames.await.unwrap(), vec![want]);
+    }
+
+    #[tokio::test]
+    async fn get_advert_path_not_found() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::NotFound));
+        let r = handler.get_advert_path(&KEY).await;
+        assert_matches!(r, Err(Error::Device(m)) if m == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn get_advert_path_bad_payload() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let event = MeshCoreEvent::new(EventType::AdvertPath, EventPayload::None);
+        let _frames = answer(rx, dispatcher, event);
+        let r = handler.get_advert_path(&KEY).await;
         assert_matches!(r, Err(Error::Protocol(_)));
     }
 
@@ -2683,6 +2926,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_channel_returns_the_error_frame() {
+        let result = create_refusing_handler().get_channel(40).await;
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn test_export_contact_returns_the_error_frame() {
+        let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
+        let result = create_refusing_handler().export_contact(Some(dest)).await;
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn test_send_login_returns_the_error_frame() {
+        let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
+        let result = create_refusing_handler().send_login(dest, "secret").await;
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn test_send_binary_req_returns_the_error_frame() {
+        let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
+        let result = create_refusing_handler()
+            .send_binary_req(dest, BinaryReqType::Status)
+            .await;
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn test_request_neighbours_returns_the_error_frame() {
+        let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
+        let result = create_refusing_handler()
+            .request_neighbours(dest, 8, 0)
+            .await;
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
+    }
+
+    #[tokio::test]
     async fn send_msg_wire_format() {
         let (handler, mut rx, dispatcher) = create_test_handler();
 
@@ -3072,7 +3353,7 @@ mod tests {
 
             let msg = ContactMessage {
                 sender_prefix: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
-                path_len: 2,
+                path_byte: PathByte(2),
                 txt_type: 1,
                 sender_timestamp: 1234567890,
                 text: "Hello!".to_string(),
@@ -3132,7 +3413,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_request_neighbours_wire_format() {
         let (handler, mut rx, dispatcher) = create_test_handler();
 
@@ -3212,7 +3493,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_send_path_discovery_wire_format() {
         let (handler, mut rx, _dispatcher) = create_test_handler();
 
@@ -3231,7 +3512,7 @@ mod tests {
         assert_eq!(sent.len(), 34); // total: 1 + 1 + 32
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_send_path_discovery_success() {
         let (handler, mut rx, dispatcher) = create_test_handler();
 
@@ -3256,7 +3537,7 @@ mod tests {
                 .await;
 
             // Small delay then emit PathDiscoveryResponse
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher_clone
                 .emit(
                     MeshCoreEvent::new(
@@ -3278,7 +3559,7 @@ mod tests {
 
         let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
         let result = handler
-            .send_path_discovery_with_timeout(dest, Duration::from_millis(500))
+            .send_path_discovery_with_timeout(dest, TIMEOUT)
             .await;
         assert!(result.is_ok());
         let resp = result.unwrap();

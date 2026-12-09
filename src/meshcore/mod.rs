@@ -279,10 +279,15 @@ impl MeshCore {
     pub async fn disconnect(&self) -> Result<()> {
         *self.connected.write().await = false;
 
-        // Abort all background tasks
-        let mut tasks = self.tasks.lock().await;
-        for task in tasks.drain(..) {
+        // Abort the background tasks and wait for each to end, so the
+        // transport they own is closed by the time this returns
+        let tasks: Vec<_> = self.tasks.lock().await.drain(..).collect();
+        // All aborts first, so dropping this future mid-wait leaves no task running
+        for task in &tasks {
             task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
         }
 
         // Close the link, which the Bluetooth stack may keep up after the
@@ -421,6 +426,12 @@ pub async fn read_task<R>(
                     }
 
                     let len = u16::from_le_bytes([buffer[1], buffer[2]]) as usize;
+                    // A start byte in text the radio printed: no frame is this long
+                    if len > crate::MAX_FRAME_LEN {
+                        use bytes::Buf;
+                        buffer.advance(1);
+                        continue;
+                    }
                     if buffer.len() < 3 + len {
                         break;
                     }
@@ -453,10 +464,13 @@ pub async fn read_task<R>(
 mod tests {
     use super::*;
     use crate::events::Contact;
+    use crate::testing::{PAUSE, TIMEOUT};
     use crate::{PublicKey, PUBLIC_KEY_LEN};
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
+    use std::future::Future;
     use std::io::Cursor;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
 
     // ========== Helper ==========
@@ -472,6 +486,20 @@ mod tests {
             contact_type: 1,
             adv_name: name.to_string(),
             ..Default::default()
+        }
+    }
+
+    // Stands in for a read or write task parked on the transport half it owns
+    struct ParkedTask(Arc<AtomicBool>);
+    impl Future for ParkedTask {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+    impl Drop for ParkedTask {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
         }
     }
 
@@ -718,21 +746,19 @@ mod tests {
         assert!(!mc.is_connected().await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_disconnect_emits_event() {
         let mc = create_test_meshcore();
         *mc.connected.write().await = true;
 
         // Subscribe to Disconnected event before disconnecting
-        let event = mc.dispatcher.wait_for_event(
-            Some(EventType::Disconnected),
-            HashMap::new(),
-            Duration::from_secs(1),
-        );
+        let event =
+            mc.dispatcher
+                .wait_for_event(Some(EventType::Disconnected), HashMap::new(), TIMEOUT);
 
         // Run the real disconnect concurrently with the waiter
         let (result, disconnect_result) = tokio::join!(event, async {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             mc.disconnect().await
         });
         disconnect_result.unwrap();
@@ -757,6 +783,38 @@ mod tests {
         assert!(mc.tasks.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn test_disconnect_waits_for_tasks_to_end() {
+        let mc = create_test_meshcore();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(ParkedTask(dropped.clone()));
+        mc.tasks.lock().await.push(handle);
+        tokio::task::yield_now().await;
+
+        mc.disconnect().await.unwrap();
+
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_disconnect_dropped_mid_wait_aborts_every_task() {
+        let mc = create_test_meshcore();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        for dropped in [&first, &second] {
+            let handle = tokio::spawn(ParkedTask(dropped.clone()));
+            mc.tasks.lock().await.push(handle);
+        }
+        tokio::task::yield_now().await;
+
+        // Polled once and dropped, as a caller's timeout would leave it
+        assert!(mc.disconnect().now_or_never().is_none());
+        tokio::task::yield_now().await;
+
+        assert!(first.load(Ordering::SeqCst));
+        assert!(second.load(Ordering::SeqCst));
+    }
+
     // ========== set_default_timeout test ==========
 
     #[tokio::test]
@@ -768,7 +826,7 @@ mod tests {
 
     // ========== subscribe / wait_for_event tests ==========
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_subscribe_receives_events() {
         let mc = create_test_meshcore();
         let received = Arc::new(RwLock::new(false));
@@ -788,34 +846,30 @@ mod tests {
             .await;
 
         // Give the spawned task a moment to run
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
         assert!(*received.read().await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_wait_for_event_success() {
         let mc = create_test_meshcore();
         let dispatcher = mc.dispatcher().clone();
 
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher
                 .emit(MeshCoreEvent::new(EventType::Battery, EventPayload::None))
                 .await;
         });
 
         let result = mc
-            .wait_for_event(
-                Some(EventType::Battery),
-                HashMap::new(),
-                Duration::from_secs(1),
-            )
+            .wait_for_event(Some(EventType::Battery), HashMap::new(), TIMEOUT)
             .await;
         assert!(result.is_some());
         assert_eq!(result.unwrap().event_type, EventType::Battery);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_wait_for_event_timeout() {
         let mc = create_test_meshcore();
         let result = mc
@@ -830,34 +884,34 @@ mod tests {
 
     // ========== event_stream tests ==========
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_stream_receives_events() {
         let mc = create_test_meshcore();
         let mut stream = mc.event_stream();
         let dispatcher = mc.dispatcher().clone();
 
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             dispatcher
                 .emit(MeshCoreEvent::new(EventType::Ok, EventPayload::None))
                 .await;
         });
 
-        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        let event = tokio::time::timeout(TIMEOUT, stream.next())
             .await
             .expect("timed out")
             .expect("stream ended");
         assert_eq!(event.event_type, EventType::Ok);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_event_stream_filtered_only_matching() {
         let mc = create_test_meshcore();
         let mut stream = mc.event_stream_filtered(EventType::Battery);
         let dispatcher = mc.dispatcher().clone();
 
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(PAUSE).await;
             // Emit a non-matching event first
             dispatcher
                 .emit(MeshCoreEvent::new(EventType::Ok, EventPayload::None))
@@ -869,7 +923,7 @@ mod tests {
         });
 
         // The filtered stream should skip the Ok event and give us Battery
-        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        let event = tokio::time::timeout(TIMEOUT, stream.next())
             .await
             .expect("timed out")
             .expect("stream ended");
@@ -904,7 +958,7 @@ mod tests {
 
     // ========== setup_event_handlers tests ==========
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_setup_event_handlers_contacts() {
         let mc = create_test_meshcore();
         mc.setup_event_handlers().await;
@@ -919,14 +973,14 @@ mod tests {
             .await;
 
         // Give the spawned handler task time to run
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
 
         let contacts = mc.contacts().await;
         assert_eq!(contacts.len(), 1);
         assert!(!mc.contacts_dirty().await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_setup_event_handlers_self_info() {
         let mc = create_test_meshcore();
         mc.setup_event_handlers().await;
@@ -942,14 +996,14 @@ mod tests {
             ))
             .await;
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
 
         let self_info = mc.self_info().await;
         assert!(self_info.is_some());
         assert_eq!(self_info.unwrap().name, "TestDevice");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_setup_event_handlers_current_time() {
         let mc = create_test_meshcore();
         mc.setup_event_handlers().await;
@@ -961,18 +1015,18 @@ mod tests {
             ))
             .await;
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
 
         let time = mc.device_time().await;
         assert_eq!(time, Some(1234567890));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_setup_event_handlers_new_contact() {
         caches_contact(EventType::NewContact).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn setup_event_handlers_next_contact() {
         caches_contact(EventType::NextContact).await;
     }
@@ -986,7 +1040,7 @@ mod tests {
             .emit(MeshCoreEvent::new(kind, EventPayload::Contact(contact)))
             .await;
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
 
         let contacts = mc.contacts().await;
         assert_eq!(contacts.len(), 1);
@@ -994,7 +1048,7 @@ mod tests {
         assert!(contacts.contains_key(&key_hex));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn setup_event_handlers_contact_bad_payload() {
         let mc = create_test_meshcore();
         mc.setup_event_handlers().await;
@@ -1005,7 +1059,7 @@ mod tests {
                 .await;
         }
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(PAUSE).await;
 
         assert!(mc.contacts().await.is_empty());
     }
@@ -1248,6 +1302,33 @@ mod tests {
         let result = ok_event.await;
         assert!(result.is_some());
         assert_eq!(result.unwrap().event_type, EventType::Ok);
+    }
+
+    #[tokio::test]
+    async fn test_read_task_text_with_a_start_byte_before_valid_frame() {
+        let dispatcher = Arc::new(EventDispatcher::new());
+        let reader = Arc::new(MessageReader::new(dispatcher.clone()));
+        let connected = Arc::new(RwLock::new(true));
+
+        // A prompt whose '>' reads as a header with a length of 0x6820
+        let mut data = b"> help\r\n".to_vec();
+        data.extend_from_slice(&[FRAME_START, 0x01, 0x00, 0x00]); // PacketType::Ok
+
+        let stream = MockStream::new(data);
+        let (read_half, _write_half) = tokio::io::split(stream);
+
+        let ok_event =
+            dispatcher.wait_for_event(Some(EventType::Ok), HashMap::new(), Duration::from_secs(2));
+
+        let dispatcher_clone = dispatcher.clone();
+        tokio::spawn(async move {
+            read_task(read_half, reader, connected, dispatcher_clone).await;
+        });
+
+        assert_eq!(
+            ok_event.await.map(|event| event.event_type),
+            Some(EventType::Ok)
+        );
     }
 
     #[tokio::test]

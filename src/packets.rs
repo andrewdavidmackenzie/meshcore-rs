@@ -27,6 +27,7 @@ pub enum PacketType {
     SignStart = 19,
     Signature = 20,
     CustomVars = 21,
+    AdvertPath = 22,
     Stats = 24,
     AutoaddConfig = 25,
     ChannelDataRecv = 27,
@@ -38,7 +39,7 @@ pub enum PacketType {
     SetFloodScope = 54,
     SendControlData = 55,
 
-    // Push notifications (0x80-0x8F)
+    // Push notifications (0x80-0x90)
     Advertisement = 0x80,
     PathUpdate = 0x81,
     Ack = 0x82,
@@ -54,7 +55,8 @@ pub enum PacketType {
     BinaryResponse = 0x8C,
     PathDiscoveryResponse = 0x8D,
     ControlData = 0x8E,
-    AdvertResponse = 0x8F,
+    ContactDeleted = 0x8F,
+    ContactsFull = 0x90,
 
     /// Unknown packet type
     Unknown = 0xFF,
@@ -85,6 +87,7 @@ impl From<u8> for PacketType {
             19 => PacketType::SignStart,
             20 => PacketType::Signature,
             21 => PacketType::CustomVars,
+            22 => PacketType::AdvertPath,
             24 => PacketType::Stats,
             25 => PacketType::AutoaddConfig,
             27 => PacketType::ChannelDataRecv,
@@ -108,7 +111,8 @@ impl From<u8> for PacketType {
             0x8C => PacketType::BinaryResponse,
             0x8D => PacketType::PathDiscoveryResponse,
             0x8E => PacketType::ControlData,
-            0x8F => PacketType::AdvertResponse,
+            0x8F => PacketType::ContactDeleted,
+            0x90 => PacketType::ContactsFull,
             _ => PacketType::Unknown,
         }
     }
@@ -145,6 +149,11 @@ impl From<u8> for BinaryReqType {
         }
     }
 }
+
+/// A sync point that stops a room server pushing posts to the client that
+/// sends it: the server pushes only posts with a timestamp greater than the
+/// client's sync point, and no post's timestamp can be greater than this
+pub const STOP_PUSHES: u32 = u32::MAX;
 
 /// Anonymous request types (for remote queries)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,7 +360,8 @@ mod tests {
         assert_eq!(PacketType::from(0x8C), PacketType::BinaryResponse);
         assert_eq!(PacketType::from(0x8D), PacketType::PathDiscoveryResponse);
         assert_eq!(PacketType::from(0x8E), PacketType::ControlData);
-        assert_eq!(PacketType::from(0x8F), PacketType::AdvertResponse);
+        assert_eq!(PacketType::from(0x8F), PacketType::ContactDeleted);
+        assert_eq!(PacketType::from(0x90), PacketType::ContactsFull);
     }
 
     #[test]

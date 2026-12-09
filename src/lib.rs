@@ -14,7 +14,12 @@
 //!     let meshcore = MeshCore::serial("/dev/ttyUSB0", 115200).await?;
 //!
 //!     // Get device info
-//!     let info = meshcore.commands().lock().await.send_appstart().await?;
+//!     let info = meshcore
+//!         .commands()
+//!         .lock()
+//!         .await
+//!         .send_appstart_as("my-app")
+//!         .await?;
 //!     println!("Connected to: {}", info.name);
 //!
 //!     // Get contacts
@@ -41,10 +46,15 @@
 //!     println!("Found devices: {:?}", devices);
 //!
 //!     // Connect to a specific device by name
-//!     let meshcore = MeshCore::ble_connect("MyDevice").await?;
+//!     let meshcore = MeshCore::ble_connect("MyDevice", Some(Duration::from_secs(5))).await?;
 //!
 //!     // Get device info
-//!     let info = meshcore.commands().lock().await.send_appstart().await?;
+//!     let info = meshcore
+//!         .commands()
+//!         .lock()
+//!         .await
+//!         .send_appstart_as("my-app")
+//!         .await?;
 //!     println!("Connected to: {}", info.name);
 //!
 //!     // Get contacts
@@ -81,6 +91,14 @@ pub const CHANNEL_INFO_LEN: usize = 1 + CHANNEL_NAME_LEN + CHANNEL_SECRET_LEN;
 pub const MAX_CHANNEL_DATA_LEN: usize = 163;
 /// The most bytes a route may occupy (`MAX_PATH_SIZE` in the firmware)
 pub const MAX_PATH_LEN: usize = 64;
+/// The most bytes a frame may carry after its three-byte header (`MAX_FRAME_SIZE` in the firmware)
+pub const MAX_FRAME_LEN: usize = 176;
+/// The command byte and seven reserved bytes that precede the application
+/// name in a `CMD_APP_START` frame
+const CMD_APP_START_HEADER_LEN: usize = 8;
+/// The most bytes an application name may occupy in `CMD_APP_START`; the
+/// firmware null-terminates it into a buffer one byte longer than a frame
+pub const MAX_APP_NAME_LEN: usize = MAX_FRAME_LEN - CMD_APP_START_HEADER_LEN;
 
 // Auto-add-contacts config bits (`CommandHandler::get_autoadd_config`/
 // `set_autoadd_config`'s `config` byte). Matches firmware's
@@ -104,11 +122,23 @@ pub use events::{
     MeshCoreEvent, MsgSentInfo, Subscription,
 };
 pub use meshcore::MeshCore;
-pub use packets::{AnonReqType, BinaryReqType, ControlType, PacketType, PayloadType, RouteType};
+pub use packets::{
+    AnonReqType, BinaryReqType, ControlType, PacketType, PayloadType, RouteType, STOP_PUSHES,
+};
 pub use parsing::PathByte;
 
 /// Result type alias using the library's Error type
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod testing {
+    use std::time::Duration;
+
+    // These values are large, but waiting doesn't take real time with
+    // start_paused = true.
+    pub const PAUSE: Duration = Duration::from_secs(1);
+    pub const TIMEOUT: Duration = PAUSE.saturating_mul(5);
+}
 
 #[cfg(test)]
 mod tests {

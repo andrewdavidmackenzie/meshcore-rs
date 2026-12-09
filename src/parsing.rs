@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::error::Error;
 use crate::events::{
-    AclEntry, AdvertResponseData, AdvertisementData, BatteryInfo, ChannelData, ChannelInfoData,
+    AclEntry, AdvertPathData, AdvertisementData, BatteryInfo, ChannelData, ChannelInfoData,
     ChannelMessage, Contact, ContactMessage, CoreStatsData, DeviceInfoData, DiscoverEntry,
     LoginSuccessData, MeshPacketHeader, MmaEntry, MsgSentInfo, Neighbour, NeighboursData,
     PacketStatsData, PathDiscoveryResponseData, PathUpdateData, RadioStatsData, RawAdvertisement,
@@ -122,7 +122,7 @@ pub fn read_bytes<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]>
 //
 // Every packet carries one after its header: hop count in bits 0-5, hash size
 // less one in bits 6-7, then `hops * hash_size` path bytes. A contact's
-// `out_path_len` and a message's `path_len` are this byte.
+// `out_path_len` and a message's `path_byte` are this byte.
 
 /// The hash size `Packet::isValidPathLen` reserves; `OUT_PATH_UNKNOWN` decodes to it.
 const PATH_HASH_SIZE_RESERVED: u8 = 4;
@@ -157,28 +157,95 @@ impl PathByte {
     }
 }
 
+// --- Contact/new advert wire-format layout ---
+//
+// Written by the companion firmware's `writeContactRespFrame`.
+// Layout: [public_key: 32][contact_type: 1][flags: 1][path_byte: 1][out_path: 64]
+// [contact_name: 32][last_advert: u32][lat: i32][lon: i32][last_modified: u32]
+
 /// Where the path byte and the route sit in the firmware's contact frame
 /// (`writeContactRespFrame`): the route field is always `MAX_PATH_LEN` bytes.
-const CONTACT_PATH_LEN_OFFSET: usize = 34;
+const CONTACT_PUBLIC_KEY_OFFSET: usize = 0;
+const CONTACT_TYPE_OFFSET: usize = CONTACT_PUBLIC_KEY_OFFSET + PUBLIC_KEY_LEN;
+const CONTACT_FLAGS_OFFSET: usize = CONTACT_TYPE_OFFSET + 1;
+const CONTACT_PATH_LEN_OFFSET: usize = CONTACT_FLAGS_OFFSET + 1;
+#[cfg(test)]
+const CONTACT_PATH_BYTE_OFFSET: usize = CONTACT_PATH_LEN_OFFSET;
 const CONTACT_OUT_PATH_OFFSET: usize = CONTACT_PATH_LEN_OFFSET + 1;
+const CONTACT_NAME_OFFSET: usize = CONTACT_OUT_PATH_OFFSET + MAX_PATH_LEN;
+const CONTACT_NAME_LEN: usize = 32;
+const CONTACT_LAST_ADVERT_OFFSET: usize = CONTACT_NAME_OFFSET + CONTACT_NAME_LEN;
+const CONTACT_LAT_OFFSET: usize = CONTACT_LAST_ADVERT_OFFSET + 4;
+const CONTACT_LON_OFFSET: usize = CONTACT_LAT_OFFSET + 4;
 /// Where `lastmod` sits in the firmware's contact frame (`writeContactRespFrame`):
 /// the last field, so the frame is 147 payload bytes.
 const CONTACT_LASTMOD_OFFSET: usize = 143;
 const CONTACT_LEN_WITH_LASTMOD: usize = CONTACT_LASTMOD_OFFSET + 4;
+const CONTACT_LEN: usize = CONTACT_LEN_WITH_LASTMOD;
+/// A contact path_byte sentinel indicating that this contact doesn't have a direct path
+#[cfg(test)]
+const OUT_PATH_UNKNOWN: u8 = PathByte::UNKNOWN.0;
 
-/// Parse a contact from raw bytes. A frame from firmware older than `lastmod`
-/// is 145 bytes and reads `lastmod` as 0.
+// --- Path byte encoding (test helpers) ---
+
+#[cfg(test)]
+mod path_byte_encoding {
+    use super::*;
+
+    // Bit layout: [hash_size: bits 7:6][hop_count: bits 5:0]
+
+    /// The high 2 bits of path_byte indicate the path hash size
+    const PATH_BYTE_SIZE_MASK: u8 = 0b11_000000;
+    /// The low 6 bits of path_byte indicate the hop count.
+    const PATH_BYTE_LENGTH_MASK: u8 = 0b00_111111;
+
+    /// Decode and validate a path byte into `(hash_size, hops, bytes_len)`.
+    /// `bytes_len` is `hops * hash_size` and never exceeds `MAX_PATH_LEN`.
+    ///
+    /// Errors on the reserved 4-byte hash size and on more hops than fit in
+    /// `MAX_PATH_LEN`, as firmware's `Packet::isValidPathLen` does.
+    pub fn decode_path_byte(path_byte: u8) -> Result<(u8, u8, usize)> {
+        let encoded_path_hash = (path_byte & PATH_BYTE_SIZE_MASK) >> 6;
+        let path_hops = path_byte & PATH_BYTE_LENGTH_MASK;
+
+        let (path_hash_size, max_hops): (u8, u8) = match encoded_path_hash {
+            0 => (1, MAX_PATH_LEN as u8),
+            1 => (2, (MAX_PATH_LEN / 2) as u8),
+            2 => (3, (MAX_PATH_LEN / 3) as u8),
+            // path_hash_size=4 is reserved
+            _ => {
+                return Err(Error::protocol(format!(
+                    "Path uses reserved 4-byte hash size: path byte {:#04x}",
+                    path_byte
+                )))
+            }
+        };
+        if path_hops > max_hops {
+            // We explicitly calculated the max out_len based on the path hash
+            // size so that we can provide a more specific error message.
+            return Err(Error::protocol(format!(
+                "Path has {} hops of {}-byte hashes, max is {}: path byte {:#04x}",
+                path_hops, path_hash_size, max_hops, path_byte
+            )));
+        }
+        // At most 64 bytes after the hop check; saturating_mul keeps it panic-free.
+        let path_bytes_len = usize::from(path_hops).saturating_mul(usize::from(path_hash_size));
+        Ok((path_hash_size, path_hops, path_bytes_len))
+    }
+}
+
+/// Parse a contact from raw bytes.
 pub fn parse_contact(data: &[u8]) -> Result<Contact> {
-    if data.len() < 145 {
+    if data.len() < CONTACT_LEN {
         return Err(Error::protocol(format!(
             "Contact data too short: {} bytes",
             data.len()
         )));
     }
 
-    let public_key: PublicKey = read_bytes(data, 0)?;
-    let contact_type = data[32];
-    let flags = data[33];
+    let public_key: PublicKey = read_bytes(data, CONTACT_PUBLIC_KEY_OFFSET)?;
+    let contact_type = data[CONTACT_TYPE_OFFSET];
+    let flags = data[CONTACT_FLAGS_OFFSET];
     let path_byte = PathByte(data[CONTACT_PATH_LEN_OFFSET]);
     let path_len = path_byte.0 as i8;
 
@@ -191,19 +258,14 @@ pub fn parse_contact(data: &[u8]) -> Result<Contact> {
         .map(<[u8]>::to_vec)
         .unwrap_or_default();
 
-    // The Name is 32 bytes at offset 99
-    let adv_name = read_string(data, 99, 32);
+    let adv_name = read_string(data, CONTACT_NAME_OFFSET, CONTACT_NAME_LEN);
 
     // Timestamps and coordinates
-    let last_advert = read_u32_le(data, 131)?;
-    let adv_lat = read_i32_le(data, 135)?;
-    let adv_lon = read_i32_le(data, 139)?;
+    let last_advert = read_u32_le(data, CONTACT_LAST_ADVERT_OFFSET)?;
+    let adv_lat = read_i32_le(data, CONTACT_LAT_OFFSET)?;
+    let adv_lon = read_i32_le(data, CONTACT_LON_OFFSET)?;
 
-    let last_modification_timestamp = if data.len() >= CONTACT_LEN_WITH_LASTMOD {
-        read_u32_le(data, CONTACT_LASTMOD_OFFSET).unwrap_or(0)
-    } else {
-        0
-    };
+    let last_modification_timestamp = read_u32_le(data, CONTACT_LASTMOD_OFFSET)?;
 
     Ok(Contact {
         public_key,
@@ -437,6 +499,12 @@ pub fn parse_status(data: &[u8], sender_prefix: [u8; 6]) -> Result<StatusData> {
     })
 }
 
+/// Where the path byte sits in each message frame.
+const CONTACT_MSG_PATH_OFFSET: usize = 6;
+const CONTACT_MSG_V3_PATH_OFFSET: usize = 9;
+const CHANNEL_MSG_PATH_OFFSET: usize = 1;
+const CHANNEL_MSG_V3_PATH_OFFSET: usize = 4;
+
 /// Parse a contact message (v2 format)
 pub fn parse_contact_msg(data: &[u8]) -> Result<ContactMessage> {
     if data.len() < 12 {
@@ -444,7 +512,10 @@ pub fn parse_contact_msg(data: &[u8]) -> Result<ContactMessage> {
     }
 
     let sender_prefix: [u8; 6] = read_bytes(data, 0)?;
-    let path_len = data[6];
+    let path_byte = data
+        .get(CONTACT_MSG_PATH_OFFSET)
+        .map(|byte| PathByte(*byte))
+        .ok_or_else(|| Error::protocol("Contact message too short"))?;
     let txt_type = data[7];
     let sender_timestamp = read_u32_le(data, 8)?;
 
@@ -463,7 +534,7 @@ pub fn parse_contact_msg(data: &[u8]) -> Result<ContactMessage> {
 
     Ok(ContactMessage {
         sender_prefix,
-        path_len,
+        path_byte,
         txt_type,
         sender_timestamp,
         text,
@@ -483,7 +554,10 @@ pub fn parse_contact_msg_v3(data: &[u8]) -> Result<ContactMessage> {
     // bytes 1-2 are reserved
 
     let sender_prefix: [u8; 6] = read_bytes(data, 3)?;
-    let path_len = data[9];
+    let path_byte = data
+        .get(CONTACT_MSG_V3_PATH_OFFSET)
+        .map(|byte| PathByte(*byte))
+        .ok_or_else(|| Error::protocol("Contact message v3 too short"))?;
     let txt_type = data[10];
     let sender_timestamp = read_u32_le(data, 11)?;
 
@@ -502,7 +576,7 @@ pub fn parse_contact_msg_v3(data: &[u8]) -> Result<ContactMessage> {
 
     Ok(ContactMessage {
         sender_prefix,
-        path_len,
+        path_byte,
         txt_type,
         sender_timestamp,
         text,
@@ -518,7 +592,10 @@ pub fn parse_channel_msg(data: &[u8]) -> Result<ChannelMessage> {
     }
 
     let channel_idx = data[0];
-    let path_len = data[1];
+    let path_byte = data
+        .get(CHANNEL_MSG_PATH_OFFSET)
+        .map(|byte| PathByte(*byte))
+        .ok_or_else(|| Error::protocol("Channel message too short"))?;
     let txt_type = data[2];
     let sender_timestamp = read_u32_le(data, 3)?;
 
@@ -530,7 +607,7 @@ pub fn parse_channel_msg(data: &[u8]) -> Result<ChannelMessage> {
 
     Ok(ChannelMessage {
         channel_idx,
-        path_len,
+        path_byte,
         txt_type,
         sender_timestamp,
         text,
@@ -564,7 +641,7 @@ pub fn parse_channel_data(data: &[u8]) -> Result<ChannelData> {
 
     let snr = byte(CHANNEL_DATA_SNR_OFFSET)? as i8 as f32 / 4.0;
     let channel_idx = byte(CHANNEL_DATA_CHANNEL_IDX_OFFSET)?;
-    let path_len = byte(CHANNEL_DATA_PATH_LEN_OFFSET)?;
+    let path_byte = PathByte(byte(CHANNEL_DATA_PATH_LEN_OFFSET)?);
     let data_type = read_u16_le(data, CHANNEL_DATA_TYPE_OFFSET)?;
     let data_len = usize::from(byte(CHANNEL_DATA_LEN_OFFSET)?);
     let end = CHANNEL_DATA_PAYLOAD_OFFSET
@@ -576,7 +653,7 @@ pub fn parse_channel_data(data: &[u8]) -> Result<ChannelData> {
 
     Ok(ChannelData {
         channel_idx,
-        path_len,
+        path_byte,
         data_type,
         data: payload.to_vec(),
         snr,
@@ -594,7 +671,10 @@ pub fn parse_channel_msg_v3(data: &[u8]) -> Result<ChannelMessage> {
     // bytes 1-2 are reserved
 
     let channel_idx = data[3];
-    let path_len = data[4];
+    let path_byte = data
+        .get(CHANNEL_MSG_V3_PATH_OFFSET)
+        .map(|byte| PathByte(*byte))
+        .ok_or_else(|| Error::protocol("Channel message v3 too short"))?;
     let txt_type = data[5];
     let sender_timestamp = read_u32_le(data, 6)?;
 
@@ -606,7 +686,7 @@ pub fn parse_channel_msg_v3(data: &[u8]) -> Result<ChannelMessage> {
 
     Ok(ChannelMessage {
         channel_idx,
-        path_len,
+        path_byte,
         txt_type,
         sender_timestamp,
         text,
@@ -913,100 +993,6 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>> {
 /// Encode bytes as a hex string
 pub fn hex_encode(data: &[u8]) -> String {
     data.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-// --- AdvertResponse wire-format layout ---
-//
-// Byte offsets and sizes for the PacketType::AdvertResponse payload,
-// returned by the device in reply to an advert request.
-
-/// Length of the request tag echoed back in the response.
-const ADVERT_RESP_TAG_LEN: usize = 4;
-/// Length of the advertisement type field.
-const ADVERT_RESP_ADV_TYPE_LEN: usize = 1;
-/// Fixed width of the node name field (padded / null-terminated).
-const ADVERT_RESP_NODE_NAME_LEN: usize = 32;
-/// Length of the timestamp field (u32 LE).
-const ADVERT_RESP_TIMESTAMP_LEN: usize = 4;
-/// Length of the flags field.
-const ADVERT_RESP_FLAGS_LEN: usize = 1;
-
-const ADVERT_RESP_TAG_OFFSET: usize = 0;
-const ADVERT_RESP_PUBKEY_OFFSET: usize = ADVERT_RESP_TAG_OFFSET + ADVERT_RESP_TAG_LEN;
-const ADVERT_RESP_ADV_TYPE_OFFSET: usize = ADVERT_RESP_PUBKEY_OFFSET + PUBLIC_KEY_LEN;
-const ADVERT_RESP_NODE_NAME_OFFSET: usize = ADVERT_RESP_ADV_TYPE_OFFSET + ADVERT_RESP_ADV_TYPE_LEN;
-const ADVERT_RESP_TIMESTAMP_OFFSET: usize =
-    ADVERT_RESP_NODE_NAME_OFFSET + ADVERT_RESP_NODE_NAME_LEN;
-const ADVERT_RESP_FLAGS_OFFSET: usize = ADVERT_RESP_TIMESTAMP_OFFSET + ADVERT_RESP_TIMESTAMP_LEN;
-
-/// Minimum payload length: tag + pubkey + adv_type + name + timestamp + flags.
-const ADVERT_RESP_MIN_LEN: usize = ADVERT_RESP_FLAGS_OFFSET + ADVERT_RESP_FLAGS_LEN;
-
-/// Offset of the optional latitude field (i32 LE), present when the
-/// payload extends beyond the flags byte.
-const ADVERT_RESP_LAT_OFFSET: usize = ADVERT_RESP_MIN_LEN;
-/// Length of one coordinate field (i32 LE).
-const ADVERT_RESP_COORD_LEN: usize = 4;
-/// Offset of the optional longitude field (i32 LE).
-const ADVERT_RESP_LON_OFFSET: usize = ADVERT_RESP_LAT_OFFSET + ADVERT_RESP_COORD_LEN;
-/// Minimum payload length to include both lat and lon.
-const ADVERT_RESP_LATLON_MIN_LEN: usize = ADVERT_RESP_LON_OFFSET + ADVERT_RESP_COORD_LEN;
-/// Offset of the optional node description field, present when the
-/// payload extends beyond lat/lon.
-const ADVERT_RESP_NODE_DESC_OFFSET: usize = ADVERT_RESP_LATLON_MIN_LEN;
-/// Fixed width of the optional node description field.
-const ADVERT_RESP_NODE_DESC_LEN: usize = 32;
-
-/// Parse an [`AdvertResponseData`] from a raw `PacketType::AdvertResponse`
-/// payload.
-///
-/// Returns an error if the payload is too short to contain the mandatory
-/// fields (tag + pubkey + adv_type + node_name + timestamp + flags = 74
-/// bytes).
-pub fn parse_advert_response(payload: &[u8]) -> Result<AdvertResponseData> {
-    if payload.len() < ADVERT_RESP_MIN_LEN {
-        return Err(Error::protocol("AdvertResponse payload too short"));
-    }
-
-    let tag: [u8; 4] = read_bytes(payload, ADVERT_RESP_TAG_OFFSET)?;
-    let pubkey: PublicKey = read_bytes(payload, ADVERT_RESP_PUBKEY_OFFSET)?;
-    let adv_type = payload[ADVERT_RESP_ADV_TYPE_OFFSET]; // jonesy:allow(bounds) -- checked >= ADVERT_RESP_MIN_LEN above
-    let node_name = read_string(
-        payload,
-        ADVERT_RESP_NODE_NAME_OFFSET,
-        ADVERT_RESP_NODE_NAME_LEN,
-    );
-    let timestamp = read_u32_le(payload, ADVERT_RESP_TIMESTAMP_OFFSET).unwrap_or(0);
-    let flags = payload.get(ADVERT_RESP_FLAGS_OFFSET).copied().unwrap_or(0);
-
-    let (lat, lon, node_desc) = if payload.len() >= ADVERT_RESP_LATLON_MIN_LEN {
-        let lat = Some(read_i32_le(payload, ADVERT_RESP_LAT_OFFSET).unwrap_or(0));
-        let lon = Some(read_i32_le(payload, ADVERT_RESP_LON_OFFSET).unwrap_or(0));
-        let desc = if payload.len() > ADVERT_RESP_NODE_DESC_OFFSET {
-            Some(read_string(
-                payload,
-                ADVERT_RESP_NODE_DESC_OFFSET,
-                ADVERT_RESP_NODE_DESC_LEN,
-            ))
-        } else {
-            None
-        };
-        (lat, lon, desc)
-    } else {
-        (None, None, None)
-    };
-
-    Ok(AdvertResponseData {
-        tag,
-        pubkey,
-        adv_type,
-        node_name,
-        timestamp,
-        flags,
-        lat,
-        lon,
-        node_desc,
-    })
 }
 
 // --- Battery payload layout ---
@@ -1675,8 +1661,49 @@ pub fn parse_path_discovery_response(payload: &[u8]) -> Result<PathDiscoveryResp
     })
 }
 
+/// Offset of the receive timestamp in a `PacketType::AdvertPath` payload.
+const ADVERT_PATH_TIMESTAMP_OFFSET: usize = 0;
+/// Offset of the path descriptor byte.
+const ADVERT_PATH_BYTE_OFFSET: usize = 4;
+/// Offset of the first path data byte (immediately after the descriptor).
+const ADVERT_PATH_DATA_OFFSET: usize = ADVERT_PATH_BYTE_OFFSET + 1;
+/// Minimum payload length: timestamp + path descriptor byte.
+const ADVERT_PATH_MIN_LEN: usize = ADVERT_PATH_DATA_OFFSET;
+
+/// Parse an [`AdvertPathData`] from a `PacketType::AdvertPath` payload.
+///
+/// Returns an error if the payload is too short, the path byte is invalid, or the path is truncated.
+pub fn parse_advert_path(payload: &[u8]) -> Result<AdvertPathData> {
+    if payload.len() < ADVERT_PATH_MIN_LEN {
+        return Err(Error::protocol("AdvertPath payload too short"));
+    }
+    let recv_timestamp = read_u32_le(payload, ADVERT_PATH_TIMESTAMP_OFFSET)?;
+    let path_byte = PathByte(
+        *payload
+            .get(ADVERT_PATH_BYTE_OFFSET)
+            .ok_or_else(|| Error::protocol("AdvertPath missing path byte"))?,
+    );
+    let path_bytes = path_byte
+        .route_len()
+        .ok_or_else(|| Error::protocol("AdvertPath path byte invalid"))?;
+    let path_end = ADVERT_PATH_DATA_OFFSET
+        .checked_add(path_bytes)
+        .ok_or_else(|| Error::protocol("AdvertPath path overflow"))?;
+    let path = payload
+        .get(ADVERT_PATH_DATA_OFFSET..path_end)
+        .ok_or_else(|| Error::protocol("AdvertPath path truncated"))?
+        .to_vec();
+    Ok(AdvertPathData {
+        recv_timestamp,
+        path_len: path_byte.hops(),
+        path_hash_len: path_byte.hash_size(),
+        path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::path_byte_encoding::decode_path_byte;
     use super::*;
     use std::assert_matches;
 
@@ -1882,28 +1909,20 @@ mod tests {
     #[test]
     fn test_parse_contact() {
         // The firmware's frame: lastmod is the last field.
-        let mut data = vec![0u8; CONTACT_LEN_WITH_LASTMOD];
-        // Public key (32 bytes)
-        data[0..6].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        // contact_type
-        data[32] = 1;
-        // flags
-        data[33] = 0x02;
-        // path_len
-        data[34] = 3;
-        // out_path (starts at 35, 64 bytes)
-        data[35..38].copy_from_slice(&[0x0A, 0x0B, 0x0C]);
-        // adv_name (starts at 99, 32 bytes)
-        data[99..104].copy_from_slice(b"Test\0");
-        // last_advert (at 131, 4 bytes)
-        data[131..135].copy_from_slice(&1000u32.to_le_bytes());
-        // adv_lat (at 135, 4 bytes)
-        data[135..139].copy_from_slice(&37774900i32.to_le_bytes());
-        // adv_lon (at 139, 4 bytes)
-        data[139..143].copy_from_slice(&(-122419400i32).to_le_bytes());
-        // last_modification_timestamp
-        data[CONTACT_LASTMOD_OFFSET..CONTACT_LEN_WITH_LASTMOD]
-            .copy_from_slice(&2000u32.to_le_bytes());
+        let mut data = vec![0u8; CONTACT_LEN];
+        data[CONTACT_PUBLIC_KEY_OFFSET..][..6]
+            .copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        data[CONTACT_TYPE_OFFSET] = 1;
+        data[CONTACT_FLAGS_OFFSET] = 0x02;
+        data[CONTACT_PATH_BYTE_OFFSET] = 3;
+        data[CONTACT_OUT_PATH_OFFSET..][..3].copy_from_slice(&[0x0A, 0x0B, 0x0C]);
+        data[CONTACT_NAME_OFFSET..][..5].copy_from_slice(b"Test\0");
+        data[CONTACT_LAST_ADVERT_OFFSET..CONTACT_LAT_OFFSET]
+            .copy_from_slice(&1000u32.to_le_bytes());
+        data[CONTACT_LAT_OFFSET..CONTACT_LON_OFFSET].copy_from_slice(&37774900i32.to_le_bytes());
+        data[CONTACT_LON_OFFSET..CONTACT_LASTMOD_OFFSET]
+            .copy_from_slice(&(-122419400i32).to_le_bytes());
+        data[CONTACT_LASTMOD_OFFSET..CONTACT_LEN].copy_from_slice(&2000u32.to_le_bytes());
 
         let contact = parse_contact(&data).unwrap();
         assert_eq!(contact.contact_type, 1);
@@ -1961,18 +1980,120 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_contact_without_lastmod_reads_zero() {
-        let mut data = vec![0u8; 145];
-        data[32] = 1;
-        data[131..135].copy_from_slice(&1000u32.to_le_bytes());
+    fn test_parse_contact_path_with_zero_hop_hash() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 2 hops of 1-byte hashes
+        data[CONTACT_PATH_BYTE_OFFSET] = 2;
+        // MeshCore reserves 0x00 and 0xFF as the first public key byte, so a
+        // 1-byte hop hash of 0x00 should not occur; this is a safety check
+        // that the path is read by length, not up to a zero byte.
+        data[CONTACT_OUT_PATH_OFFSET..][..2].copy_from_slice(&[0x00, 0x5A]);
 
         let contact = parse_contact(&data).unwrap();
-        assert_eq!(contact.last_modification_timestamp, 0);
+        assert_eq!(contact.out_path, vec![0x00, 0x5A]);
+    }
+
+    #[test]
+    fn test_parse_contact_path_with_two_byte_hashes() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 2 hops of 2-byte hashes (bits 6-7 = 0b01 -> +1 = 2)
+        data[CONTACT_PATH_BYTE_OFFSET] = 0b01_000010;
+        data[CONTACT_OUT_PATH_OFFSET..][..4].copy_from_slice(&[0x12, 0x00, 0x00, 0x34]);
+
+        let contact = parse_contact(&data).unwrap();
+        assert_eq!(contact.out_path, vec![0x12, 0x00, 0x00, 0x34]);
+    }
+
+    #[test]
+    fn test_parse_contact_path_with_three_byte_hashes() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 2 hops of 3-byte hashes (bits 6-7 = 0b10 -> +1 = 3)
+        data[CONTACT_PATH_BYTE_OFFSET] = 0b10_000010;
+        data[CONTACT_OUT_PATH_OFFSET..][..6].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+        // Bytes past the path are not part of it
+        data[CONTACT_OUT_PATH_OFFSET + 6] = 0x07;
+
+        let contact = parse_contact(&data).unwrap();
+        assert_eq!(contact.out_path, vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    }
+
+    #[test]
+    fn test_parse_contact_path_with_max_one_byte_hops() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 63 hops of 1-byte hashes, the most the hop bits can hold
+        data[CONTACT_PATH_BYTE_OFFSET] = 0b00_111111;
+        data[CONTACT_OUT_PATH_OFFSET..][..63].fill(0x11);
+        // Bytes past the path are not part of it
+        data[CONTACT_OUT_PATH_OFFSET + 63] = 0x22;
+
+        let contact = parse_contact(&data).unwrap();
+        assert_eq!(contact.out_path, vec![0x11; 63]);
+    }
+
+    #[test]
+    fn test_parse_contact_path_filling_path_field() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 32 hops of 2-byte hashes = 64 bytes, the whole path field
+        data[CONTACT_PATH_BYTE_OFFSET] = 0b01_100000;
+        data[CONTACT_OUT_PATH_OFFSET..CONTACT_NAME_OFFSET].fill(0x33);
+
+        let contact = parse_contact(&data).unwrap();
+        assert_eq!(contact.out_path, vec![0x33; 64]);
+    }
+
+    #[test]
+    fn test_parse_contact_unknown_path_is_empty() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        data[CONTACT_PATH_BYTE_OFFSET] = OUT_PATH_UNKNOWN;
+        data[CONTACT_OUT_PATH_OFFSET] = 0x0A;
+
+        let contact = parse_contact(&data).unwrap();
+        assert_eq!(contact.path_len, -1);
+        assert!(contact.out_path.is_empty());
+    }
+
+    #[test]
+    fn test_parse_contact_path_too_long_yields_empty() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 63 hops of 3-byte hashes = 189 bytes, past the 64-byte field.
+        // PathByte::route_len() returns None for oversize paths, so out_path is empty.
+        data[CONTACT_PATH_BYTE_OFFSET] = 0xBF;
+
+        let contact = parse_contact(&data).unwrap();
+        assert!(contact.out_path.is_empty());
+    }
+
+    #[test]
+    fn test_decode_path_byte_max_hops_per_hash_size() {
+        // The most hops that fit in the 64-byte path decode...
+        assert_eq!(decode_path_byte(0b00_111111).unwrap(), (1, 63, 63));
+        assert_eq!(decode_path_byte(0b01_100000).unwrap(), (2, 32, 64));
+        assert_eq!(decode_path_byte(0b10_010101).unwrap(), (3, 21, 63));
+        // ...and one more hop errors
+        assert!(decode_path_byte(0b01_100001)
+            .unwrap_err()
+            .to_string()
+            .contains("Path has 33 hops of 2-byte hashes, max is 32"));
+        assert!(decode_path_byte(0b10_010110)
+            .unwrap_err()
+            .to_string()
+            .contains("Path has 22 hops of 3-byte hashes, max is 21"));
+    }
+
+    #[test]
+    fn test_parse_contact_four_byte_hashes_yields_empty() {
+        let mut data = vec![0u8; CONTACT_LEN];
+        // path_len: 1 hop of 4-byte hashes (bits 6-7 = 0b11), reserved by firmware.
+        // PathByte::route_len() returns None for the reserved hash size, so out_path is empty.
+        data[CONTACT_PATH_BYTE_OFFSET] = 0b11_000001;
+
+        let contact = parse_contact(&data).unwrap();
+        assert!(contact.out_path.is_empty());
     }
 
     #[test]
     fn test_parse_contact_too_short() {
-        let data = vec![0u8; 100];
+        let data = vec![0u8; CONTACT_LEN - 1];
         assert!(parse_contact(&data).is_err());
     }
 
@@ -2079,7 +2200,7 @@ mod tests {
         let mut data = vec![0u8; 20];
         // sender_prefix at 0
         data[0..6].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        data[6] = 2; // path_len
+        data[6] = 0x45; // path byte: 5 hops over 2-byte hashes
         data[7] = 1; // txt_type
                      // sender_timestamp at 8
         data[8..12].copy_from_slice(&1234567890u32.to_le_bytes());
@@ -2088,7 +2209,9 @@ mod tests {
 
         let msg = parse_contact_msg(&data).unwrap();
         assert_eq!(msg.sender_prefix, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        assert_eq!(msg.path_len, 2);
+        assert_eq!(msg.path_byte, PathByte(0x45));
+        assert_eq!(msg.path_byte.hops(), 5);
+        assert_eq!(msg.path_byte.hash_size(), 2);
         assert_eq!(msg.txt_type, 1);
         assert_eq!(msg.sender_timestamp, 1234567890);
         assert_eq!(msg.text, "Hi there");
@@ -2126,7 +2249,7 @@ mod tests {
                       // reserved bytes at 1-2
                       // sender_prefix at 3
         data[3..9].copy_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        data[9] = 3; // path_len
+        data[9] = 3; // path byte: 3 hops over 1-byte hashes
         data[10] = 1; // txt_type
                       // sender_timestamp at 11
         data[11..15].copy_from_slice(&1234567890u32.to_le_bytes());
@@ -2136,7 +2259,9 @@ mod tests {
         let msg = parse_contact_msg_v3(&data).unwrap();
         assert_eq!(msg.snr, Some(10.0));
         assert_eq!(msg.sender_prefix, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
-        assert_eq!(msg.path_len, 3);
+        assert_eq!(msg.path_byte, PathByte(3));
+        assert_eq!(msg.path_byte.hops(), 3);
+        assert_eq!(msg.path_byte.hash_size(), 1);
         assert_eq!(msg.text, "V3 msg!!");
     }
 
@@ -2150,14 +2275,16 @@ mod tests {
     fn test_parse_channel_msg() {
         let mut data = Vec::new();
         data.push(5); // channel_idx
-        data.push(1); // path_len
+        data.push(0x40); // path byte: 0 hops, 2-byte hashes
         data.push(0); // txt_type
         data.extend_from_slice(&1234567890u32.to_le_bytes());
         data.extend_from_slice(b"Channel");
 
         let msg = parse_channel_msg(&data).unwrap();
         assert_eq!(msg.channel_idx, 5);
-        assert_eq!(msg.path_len, 1);
+        assert_eq!(msg.path_byte, PathByte(0x40));
+        assert_eq!(msg.path_byte.hops(), 0);
+        assert_eq!(msg.path_byte.hash_size(), 2);
         assert_eq!(msg.text, "Channel");
     }
 
@@ -2173,7 +2300,7 @@ mod tests {
         data.push(40); // snr_raw = 40, SNR = 10.0
         data.extend_from_slice(&[0x00, 0x00]); // reserved bytes
         data.push(5); // channel_idx
-        data.push(2); // path_len
+        data.push(2); // path byte: 2 hops over 1-byte hashes
         data.push(0); // txt_type
         data.extend_from_slice(&1234567890u32.to_le_bytes());
         data.extend_from_slice(b"V3 chan");
@@ -2181,7 +2308,7 @@ mod tests {
         let msg = parse_channel_msg_v3(&data).unwrap();
         assert_eq!(msg.snr, Some(10.0));
         assert_eq!(msg.channel_idx, 5);
-        assert_eq!(msg.path_len, 2);
+        assert_eq!(msg.path_byte, PathByte(2));
         assert_eq!(msg.text, "V3 chan");
     }
 
@@ -2197,7 +2324,7 @@ mod tests {
         let datagram = parse_channel_data(&data).unwrap();
         assert_eq!(datagram.snr, 10.0);
         assert_eq!(datagram.channel_idx, 6);
-        assert_eq!(datagram.path_len, 0xFF);
+        assert_eq!(datagram.path_byte, PathByte::UNKNOWN);
         assert_eq!(datagram.data_type, 0xFF42);
         assert_eq!(datagram.data, vec![0xDE, 0xAD, 0xBE]);
     }
@@ -2551,120 +2678,6 @@ mod tests {
         data.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
 
         assert!(parse_raw_advertisement(&data).is_err());
-    }
-
-    // ========== parse_advert_response tests ==========
-
-    /// Build a minimal valid AdvertResponse payload (74 bytes: tag + pubkey
-    /// + adv_type + node_name + timestamp + flags).
-    fn build_advert_response_payload() -> Vec<u8> {
-        let mut data = Vec::new();
-        data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // tag
-        data.extend_from_slice(&[0xAA; PUBLIC_KEY_LEN]);
-        data.push(2); // adv_type
-        let mut name = [0u8; 32];
-        name[..5].copy_from_slice(b"TestN");
-        data.extend_from_slice(&name); // node_name (32 bytes)
-        data.extend_from_slice(&1700000000u32.to_le_bytes()); // timestamp
-        data.push(0x05); // flags
-        data
-    }
-
-    #[test]
-    fn test_parse_advert_response_too_short() {
-        let data = vec![0u8; ADVERT_RESP_MIN_LEN - 1];
-        assert!(parse_advert_response(&data).is_err());
-    }
-
-    #[test]
-    fn test_parse_advert_response_empty() {
-        assert!(parse_advert_response(&[]).is_err());
-    }
-
-    #[test]
-    fn test_parse_advert_response_minimal() {
-        let data = build_advert_response_payload();
-        assert_eq!(data.len(), ADVERT_RESP_MIN_LEN);
-
-        let resp = parse_advert_response(&data).unwrap();
-        assert_eq!(resp.tag, [0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(resp.pubkey, [0xAA; PUBLIC_KEY_LEN]);
-        assert_eq!(resp.adv_type, 2);
-        assert_eq!(resp.node_name, "TestN");
-        assert_eq!(resp.timestamp, 1700000000);
-        assert_eq!(resp.flags, 0x05);
-        assert!(resp.lat.is_none());
-        assert!(resp.lon.is_none());
-        assert!(resp.node_desc.is_none());
-    }
-
-    #[test]
-    fn test_parse_advert_response_with_latlon() {
-        let mut data = build_advert_response_payload();
-        data.extend_from_slice(&37774900i32.to_le_bytes()); // lat
-        data.extend_from_slice(&(-122419400i32).to_le_bytes()); // lon
-        assert_eq!(data.len(), ADVERT_RESP_LATLON_MIN_LEN);
-
-        let resp = parse_advert_response(&data).unwrap();
-        assert_eq!(resp.lat, Some(37774900));
-        assert_eq!(resp.lon, Some(-122419400));
-        assert!(resp.node_desc.is_none());
-    }
-
-    #[test]
-    fn test_parse_advert_response_with_latlon_and_desc() {
-        let mut data = build_advert_response_payload();
-        data.extend_from_slice(&37774900i32.to_le_bytes()); // lat
-        data.extend_from_slice(&(-122419400i32).to_le_bytes()); // lon
-        let mut desc = [0u8; 32];
-        desc[..6].copy_from_slice(b"Relay1");
-        data.extend_from_slice(&desc); // node_desc
-
-        let resp = parse_advert_response(&data).unwrap();
-        assert_eq!(resp.lat, Some(37774900));
-        assert_eq!(resp.lon, Some(-122419400));
-        assert_eq!(resp.node_desc.as_deref(), Some("Relay1"));
-    }
-
-    #[test]
-    fn test_parse_advert_response_partial_latlon_ignored() {
-        // Payload extends past flags but not enough for both lat and lon
-        let mut data = build_advert_response_payload();
-        data.extend_from_slice(&[0xFF; 4]); // only 4 extra bytes, need 8
-
-        let resp = parse_advert_response(&data).unwrap();
-        // Not enough for lat+lon, so they remain None
-        assert!(resp.lat.is_none());
-        assert!(resp.lon.is_none());
-    }
-
-    #[test]
-    fn test_parse_advert_response_latlon_exact_no_desc() {
-        // Exactly at LATLON_MIN_LEN: lat+lon present but no description
-        let mut data = build_advert_response_payload();
-        data.extend_from_slice(&0i32.to_le_bytes()); // lat = 0
-        data.extend_from_slice(&0i32.to_le_bytes()); // lon = 0
-
-        let resp = parse_advert_response(&data).unwrap();
-        assert_eq!(resp.lat, Some(0));
-        assert_eq!(resp.lon, Some(0));
-        assert!(resp.node_desc.is_none());
-    }
-
-    #[test]
-    fn test_parse_advert_response_offset_constants() {
-        // Verify the computed constants match the documented byte layout
-        assert_eq!(ADVERT_RESP_TAG_OFFSET, 0);
-        assert_eq!(ADVERT_RESP_PUBKEY_OFFSET, 4);
-        assert_eq!(ADVERT_RESP_ADV_TYPE_OFFSET, 36);
-        assert_eq!(ADVERT_RESP_NODE_NAME_OFFSET, 37);
-        assert_eq!(ADVERT_RESP_TIMESTAMP_OFFSET, 69);
-        assert_eq!(ADVERT_RESP_FLAGS_OFFSET, 73);
-        assert_eq!(ADVERT_RESP_MIN_LEN, 74);
-        assert_eq!(ADVERT_RESP_LAT_OFFSET, 74);
-        assert_eq!(ADVERT_RESP_LON_OFFSET, 78);
-        assert_eq!(ADVERT_RESP_LATLON_MIN_LEN, 82);
-        assert_eq!(ADVERT_RESP_NODE_DESC_OFFSET, 82);
     }
 
     // ========== parse_battery tests ==========
@@ -3417,6 +3430,45 @@ mod tests {
         data.extend_from_slice(&[0x01, 0x02]); // only 2 bytes, need 5
 
         assert!(parse_path_discovery_response(&data).is_err());
+    }
+
+    #[test]
+    fn test_parse_advert_path_too_short() {
+        assert!(parse_advert_path(&[]).is_err());
+        assert!(parse_advert_path(&[0; 4]).is_err()); // need at least 5
+    }
+
+    #[test]
+    fn test_parse_advert_path_direct() {
+        let mut data = 1_700_000_000u32.to_le_bytes().to_vec();
+        data.push(0x00); // hash_len=1, path_len=0
+        let path = parse_advert_path(&data).unwrap();
+        assert_eq!(path.recv_timestamp, 1_700_000_000);
+        assert_eq!((path.path_len, path.path_hash_len), (0, 1));
+        assert!(path.path.is_empty());
+    }
+
+    #[test]
+    fn test_parse_advert_path_two_byte_hops() {
+        let mut data = 1_700_000_000u32.to_le_bytes().to_vec();
+        data.push(0b01_000010); // hash_len=2, path_len=2
+        data.extend_from_slice(&[0x32, 0x63, 0x26, 0x62]);
+        let path = parse_advert_path(&data).unwrap();
+        assert_eq!((path.path_len, path.path_hash_len), (2, 2));
+        assert_eq!(path.path, vec![0x32, 0x63, 0x26, 0x62]);
+    }
+
+    #[test]
+    fn test_parse_advert_path_truncated_or_reserved() {
+        let mut data = 1_700_000_000u32.to_le_bytes().to_vec();
+        data.push(0b00_000010); // two one-byte hops announced
+        data.push(0x33); // one present
+        assert!(parse_advert_path(&data).is_err());
+
+        let mut data = 1_700_000_000u32.to_le_bytes().to_vec();
+        data.push(0b11_000001); // hash size 4 is reserved
+        data.push(0x00);
+        assert!(parse_advert_path(&data).is_err());
     }
 
     #[test]
