@@ -281,10 +281,23 @@ pub fn parse_contact(data: &[u8]) -> Result<Contact> {
     })
 }
 
-/// Parse self-info from raw bytes (109+ bytes)
+// --- SelfInfo wire-format layout ---
+//
+// The companion's `CMD_GET_SELF_INFO` response: after the radio-frequency
+// block at byte 47 (`radio_freq` at 47, `radio_bw` at 51), the remaining
+// frame is the LoRa link parameters and the node name: `sf` at 55, `cr` at
+// 56 and the name that follows. Both `sf`/`cr` travel together.
+
+const SELF_INFO_MIN_LEN: usize = 52;
+const SELF_INFO_SF_OFFSET: usize = 55;
+const SELF_INFO_CR_OFFSET: usize = SELF_INFO_SF_OFFSET + 1;
+const SELF_INFO_NAME_OFFSET: usize = SELF_INFO_CR_OFFSET + 1;
+
+/// Parse self-info from raw bytes: `SELF_INFO_MIN_LEN` for the fixed fields,
+// and `SELF_INFO_NAME_OFFSET` for the trailing name
 pub fn parse_self_info(data: &[u8]) -> Result<SelfInfo> {
-    // We can index safely into data up to 52 bytes
-    if data.len() < 52 {
+    // We can index safely into data up to SELF_INFO_MIN_LEN bytes
+    if data.len() < SELF_INFO_MIN_LEN {
         return Err(Error::protocol(format!(
             "SelfInfo data too short: {} bytes",
             data.len()
@@ -314,15 +327,18 @@ pub fn parse_self_info(data: &[u8]) -> Result<SelfInfo> {
     let radio_freq = read_u32_le(data, 47)?;
     let radio_bw = read_u32_le(data, 51)?;
 
-    // check if we can go beyond 55 bytes
-    let (sf, cr, name) = if data.len() >= 55 {
-        let sf = data[55]; // jonesy:allow(bounds)
-        let cr = data[56]; // jonesy:allow(bounds)
+    // check if we can go beyond the radio-frequency block
+    let (sf, cr, name) = if data.len() >= SELF_INFO_NAME_OFFSET {
+        let sf = data[SELF_INFO_SF_OFFSET]; // jonesy:allow(bounds) -- checked >= SELF_INFO_NAME_OFFSET
+        let cr = data[SELF_INFO_CR_OFFSET]; // jonesy:allow(bounds)
 
         // check data is longer and read string from byte 57 to the end
-        let name = if data.len() > 57 {
-            // jonesy:allow(overflow) - if larger than 57, can't underflow
-            read_string(data, 57, data.len() - 57)
+        let name = if data.len() > SELF_INFO_NAME_OFFSET {
+            read_string(
+                data,
+                SELF_INFO_NAME_OFFSET,
+                data.len() - SELF_INFO_NAME_OFFSET,
+            )
         } else {
             String::new()
         };
@@ -2118,10 +2134,10 @@ mod tests {
         data[47..51].copy_from_slice(&915000000u32.to_le_bytes());
         // radio_bw at 51
         data[51..55].copy_from_slice(&125000u32.to_le_bytes());
-        data[55] = 7; // sf
-        data[56] = 5; // cr
-                      // name at 57
-        data[57..60].copy_from_slice(b"Dev");
+        data[SELF_INFO_SF_OFFSET] = 7; // sf
+        data[SELF_INFO_CR_OFFSET] = 5; // cr
+                                       // name at SELF_INFO_NAME_OFFSET
+        data[SELF_INFO_NAME_OFFSET..SELF_INFO_NAME_OFFSET + 3].copy_from_slice(b"Dev");
 
         let info = parse_self_info(&data).unwrap();
         assert_eq!(info.adv_type, 1);
@@ -2143,6 +2159,35 @@ mod tests {
     fn test_parse_self_info_too_short() {
         let data = vec![0u8; 40];
         assert!(parse_self_info(&data).is_err());
+    }
+
+    #[test]
+    fn test_parse_self_info_short_frame_does_not_panic() {
+        // The bug in #92: a frame exactly 55 bytes passes `>= 55` and
+        // reads `data[56]` out of bounds. Any frame shorter than
+        // `SELF_INFO_NAME_OFFSET` (57) must be valid with sf=0, cr=0.
+        // Frames shorter than 55 need valid radio_freq/bw to reach the
+        // branch; 55-56 need the fix.
+        for len in [55, 56] {
+            let data = vec![0u8; len];
+            let info = parse_self_info(&data).unwrap();
+            assert_eq!(info.sf, 0);
+            assert_eq!(info.cr, 0);
+            assert_eq!(info.name, "");
+        }
+    }
+
+    #[test]
+    fn test_parse_self_info_boundary_name_is_empty() {
+        // Exactly SF/CR fit but the name does not: the inner `> NAME_OFFSET`
+        // check keeps the name empty.
+        let mut data = vec![0u8; SELF_INFO_NAME_OFFSET];
+        data[SELF_INFO_SF_OFFSET] = 7;
+        data[SELF_INFO_CR_OFFSET] = 5;
+        let info = parse_self_info(&data).unwrap();
+        assert_eq!(info.sf, 7);
+        assert_eq!(info.cr, 5);
+        assert_eq!(info.name, "");
     }
 
     #[test]
