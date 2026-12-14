@@ -611,22 +611,13 @@ impl CommandHandler {
 
     /// Get the radio's tuning parameters: the rx delay base and the airtime factor
     ///
-    /// The firmware has had this command since version `companion-v1.7.3`.
+    /// Introduced in companion firmware `companion-v1.7.3`.
     ///
     /// Format: [CMD_GET_TUNING_PARAMS=0x2B]
     pub async fn get_tuning_params(&self) -> Result<TuningParams> {
         let data = [CMD_GET_TUNING_PARAMS];
-        let event = self
-            .send_multi(
-                &data,
-                &[EventType::TuningParams, EventType::Error],
-                self.default_timeout,
-            )
-            .await?;
+        let event = self.send_expecting(&data, EventType::TuningParams).await?;
 
-        if event.event_type == EventType::Error {
-            return device_error(event.payload);
-        }
         let EventPayload::TuningParams(params) = event.payload else {
             return Err(Error::protocol("Unexpected response to get tuning params"));
         };

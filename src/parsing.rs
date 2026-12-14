@@ -3497,9 +3497,11 @@ mod tests {
     fn test_parse_tuning_params() {
         let mut data = 1_500u32.to_le_bytes().to_vec();
         data.extend_from_slice(&2_000u32.to_le_bytes());
-        let params = parse_tuning_params(&data).unwrap();
-        assert_eq!(params.rx_delay_base, 1_500);
-        assert_eq!(params.airtime_factor, 2_000);
+        let want = TuningParams {
+            rx_delay_base: 1_500,
+            airtime_factor: 2_000,
+        };
+        assert_eq!(parse_tuning_params(&data).unwrap(), want);
     }
 
     #[test]
