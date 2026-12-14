@@ -210,6 +210,17 @@ fn device_error<T>(payload: EventPayload) -> Result<T> {
     }
 }
 
+/// Name what a command waited for, for a timeout error
+///
+/// `Option`'s own `Debug` output would put `Some(SelfInfo)` in a message the
+/// application shows to its user.
+fn awaited_name(event_type: Option<EventType>) -> String {
+    match event_type {
+        Some(event_type) => format!("{event_type:?}"),
+        None => "any event".to_string(),
+    }
+}
+
 /// Build the APPSTART frame: the command byte, seven reserved bytes the
 /// firmware ignores, and then the name of whatever is connecting
 ///
@@ -275,7 +286,7 @@ impl CommandHandler {
         self.dispatcher
             .wait_for_event_on(&mut rx, expected_event, HashMap::new(), timeout)
             .await
-            .ok_or_else(|| Error::timeout(format!("{:?}", expected_event)))
+            .ok_or_else(|| Error::timeout(awaited_name(expected_event)))
     }
 
     /// Send raw data and wait for one of multiple response types
@@ -325,7 +336,7 @@ impl CommandHandler {
         self.dispatcher
             .wait_for_event(event_type, filters, timeout)
             .await
-            .ok_or_else(|| Error::timeout(format!("{:?}", event_type)))
+            .ok_or_else(|| Error::timeout(awaited_name(event_type)))
     }
 
     /// Wait for any of the specified events
@@ -1851,7 +1862,7 @@ mod tests {
             .send_with_timeout(&[0x01], Some(EventType::Ok), Duration::from_millis(10))
             .await;
 
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), "Timeout waiting for Ok");
 
         // Verify data was sent
         let sent = recv_task.await.unwrap();
@@ -1891,7 +1902,21 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), "Timeout waiting for Ok");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_command_handler_wait_for_event_none_timeout() {
+        let (handler, _rx, _dispatcher) = create_test_handler();
+
+        let result = handler
+            .wait_for_event(None, HashMap::new(), Duration::from_millis(10))
+            .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Timeout waiting for any event"
+        );
     }
 
     #[tokio::test(start_paused = true)]
