@@ -28,6 +28,7 @@ pub enum PacketType {
     Signature = 20,
     CustomVars = 21,
     AdvertPath = 22,
+    TuningParams = 23,
     Stats = 24,
     AutoaddConfig = 25,
     ChannelDataRecv = 27,
@@ -88,6 +89,7 @@ impl From<u8> for PacketType {
             20 => PacketType::Signature,
             21 => PacketType::CustomVars,
             22 => PacketType::AdvertPath,
+            23 => PacketType::TuningParams,
             24 => PacketType::Stats,
             25 => PacketType::AutoaddConfig,
             27 => PacketType::ChannelDataRecv,
@@ -329,6 +331,7 @@ mod tests {
         assert_eq!(PacketType::from(19), PacketType::SignStart);
         assert_eq!(PacketType::from(20), PacketType::Signature);
         assert_eq!(PacketType::from(21), PacketType::CustomVars);
+        assert_eq!(PacketType::from(23), PacketType::TuningParams);
         assert_eq!(PacketType::from(24), PacketType::Stats);
         assert_eq!(PacketType::from(25), PacketType::AutoaddConfig);
         assert_eq!(PacketType::from(27), PacketType::ChannelDataRecv);
