@@ -2461,7 +2461,8 @@ mod tests {
         drop(handler);
 
         assert_eq!(got, params);
-        assert_eq!(frames.await.unwrap(), vec![vec![CMD_GET_TUNING_PARAMS]]);
+        // The literal wire value, so a wrong constant fails here
+        assert_eq!(frames.await.unwrap(), vec![vec![43]]);
     }
 
     #[tokio::test]
