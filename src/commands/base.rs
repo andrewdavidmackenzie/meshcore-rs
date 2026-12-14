@@ -1906,7 +1906,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_command_handler_wait_for_any_type_of_event_timeout() {
+    async fn test_command_handler_wait_for_event_none_timeout() {
         let (handler, _rx, _dispatcher) = create_test_handler();
 
         let result = handler
