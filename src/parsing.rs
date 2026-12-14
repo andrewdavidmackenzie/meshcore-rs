@@ -9,7 +9,7 @@ use crate::events::{
     ChannelMessage, Contact, ContactMessage, CoreStatsData, DeviceInfoData, DiscoverEntry,
     LoginSuccessData, MeshPacketHeader, MmaEntry, MsgSentInfo, Neighbour, NeighboursData,
     PacketStatsData, PathDiscoveryResponseData, PathUpdateData, RadioStatsData, RawAdvertisement,
-    SelfInfo, StatsCategory, StatsData, StatusData, TraceHop, TraceInfo,
+    SelfInfo, StatsCategory, StatsData, StatusData, TraceHop, TraceInfo, TuningParams,
 };
 use crate::packets::{PayloadType, RouteType};
 use crate::{
@@ -1674,6 +1674,27 @@ pub fn parse_path_discovery_response(payload: &[u8]) -> Result<PathDiscoveryResp
         in_path_len,
         in_path_hash_len,
         in_path,
+    })
+}
+
+/// Offset of the rx delay base in a `PacketType::TuningParams` payload.
+const TUNING_RX_DELAY_BASE_OFFSET: usize = 0;
+/// Offset of the airtime factor.
+const TUNING_AIRTIME_FACTOR_OFFSET: usize = 4;
+
+/// The firmware sends each tuning param as its float setting times this.
+const TUNING_PARAM_SCALE: f32 = 1000.0;
+
+/// Parse a [`TuningParams`] from a `PacketType::TuningParams` payload.
+///
+/// Format: [rx_delay_base: u32][airtime_factor: u32], both little-endian,
+/// each in thousandths. Returns an error if the payload is too short.
+pub fn parse_tuning_params(payload: &[u8]) -> Result<TuningParams> {
+    let rx_delay_base = read_u32_le(payload, TUNING_RX_DELAY_BASE_OFFSET)?;
+    let airtime_factor = read_u32_le(payload, TUNING_AIRTIME_FACTOR_OFFSET)?;
+    Ok(TuningParams {
+        rx_delay_base: rx_delay_base as f32 / TUNING_PARAM_SCALE,
+        airtime_factor: airtime_factor as f32 / TUNING_PARAM_SCALE,
     })
 }
 
@@ -3475,6 +3496,23 @@ mod tests {
         data.extend_from_slice(&[0x01, 0x02]); // only 2 bytes, need 5
 
         assert!(parse_path_discovery_response(&data).is_err());
+    }
+
+    #[test]
+    fn test_parse_tuning_params() {
+        let mut data = 1_500u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&2_000u32.to_le_bytes());
+        let want = TuningParams {
+            rx_delay_base: 1.5,
+            airtime_factor: 2.0,
+        };
+        assert_eq!(parse_tuning_params(&data).unwrap(), want);
+    }
+
+    #[test]
+    fn test_parse_tuning_params_too_short() {
+        assert!(parse_tuning_params(&[]).is_err());
+        assert!(parse_tuning_params(&[0; 7]).is_err()); // need 8
     }
 
     #[test]

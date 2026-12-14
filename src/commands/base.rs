@@ -63,6 +63,7 @@ const CMD_SET_OTHER_PARAMS: u8 = 38;
 const CMD_GET_CUSTOM_VARS: u8 = 40;
 const CMD_SET_CUSTOM_VAR: u8 = 41;
 const CMD_GET_ADVERT_PATH: u8 = 42;
+const CMD_GET_TUNING_PARAMS: u8 = 43;
 const CMD_SEND_BINARY_REQ: u8 = 50;
 const CMD_FACTORY_RESET: u8 = 51;
 const CMD_PATH_DISCOVERY: u8 = 52;
@@ -605,6 +606,21 @@ impl CommandHandler {
         match event.payload {
             EventPayload::CustomVars(vars) => Ok(vars),
             _ => Err(Error::protocol("Unexpected response to custom vars query")),
+        }
+    }
+
+    /// Get the radio's tuning parameters: the rx delay base and the airtime factor
+    ///
+    /// Introduced in companion firmware `companion-v1.7.3`.
+    ///
+    /// Format: [CMD_GET_TUNING_PARAMS=0x2B]
+    pub async fn get_tuning_params(&self) -> Result<TuningParams> {
+        let data = [CMD_GET_TUNING_PARAMS];
+        let event = self.send_expecting(&data, EventType::TuningParams).await?;
+
+        match event.payload {
+            EventPayload::TuningParams(params) => Ok(params),
+            _ => Err(Error::protocol("Unexpected response to get tuning params")),
         }
     }
 
@@ -2428,6 +2444,41 @@ mod tests {
         let event = MeshCoreEvent::new(EventType::AdvertPath, EventPayload::None);
         let _frames = answer(rx, dispatcher, event);
         let r = handler.get_advert_path(&KEY).await;
+        assert_matches!(r, Err(Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn get_tuning_params() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let params = TuningParams {
+            rx_delay_base: 1.5,
+            airtime_factor: 2.0,
+        };
+        let event = MeshCoreEvent::new(EventType::TuningParams, EventPayload::TuningParams(params));
+        let frames = answer(rx, dispatcher, event);
+
+        let got = handler.get_tuning_params().await.unwrap();
+        drop(handler);
+
+        assert_eq!(got, params);
+        // The literal wire value, so a wrong constant fails here
+        assert_eq!(frames.await.unwrap(), vec![vec![43]]);
+    }
+
+    #[tokio::test]
+    async fn get_tuning_params_device_error() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error("\u{1}"));
+        let r = handler.get_tuning_params().await;
+        assert_matches!(r, Err(Error::Device(m)) if m == "\u{1}");
+    }
+
+    #[tokio::test]
+    async fn get_tuning_params_bad_payload() {
+        let (handler, rx, dispatcher) = create_test_handler();
+        let event = MeshCoreEvent::new(EventType::TuningParams, EventPayload::None);
+        let _frames = answer(rx, dispatcher, event);
+        let r = handler.get_tuning_params().await;
         assert_matches!(r, Err(Error::Protocol(_)));
     }
 
