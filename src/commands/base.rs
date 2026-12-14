@@ -618,10 +618,10 @@ impl CommandHandler {
         let data = [CMD_GET_TUNING_PARAMS];
         let event = self.send_expecting(&data, EventType::TuningParams).await?;
 
-        let EventPayload::TuningParams(params) = event.payload else {
-            return Err(Error::protocol("Unexpected response to get tuning params"));
-        };
-        Ok(params)
+        match event.payload {
+            EventPayload::TuningParams(params) => Ok(params),
+            _ => Err(Error::protocol("Unexpected response to get tuning params")),
+        }
     }
 
     /// Set a custom variable
@@ -2451,8 +2451,8 @@ mod tests {
     async fn get_tuning_params() {
         let (handler, rx, dispatcher) = create_test_handler();
         let params = TuningParams {
-            rx_delay_base: 1_500,
-            airtime_factor: 2_000,
+            rx_delay_base: 1.5,
+            airtime_factor: 2.0,
         };
         let event = MeshCoreEvent::new(EventType::TuningParams, EventPayload::TuningParams(params));
         let frames = answer(rx, dispatcher, event);

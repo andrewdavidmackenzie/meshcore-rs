@@ -188,7 +188,7 @@ traffic never triggers it; use `LogData` for general monitoring as above.
 - `set_other_params()` - Manual-add flag, telemetry modes, advert location policy, multi-acks
 - `set_tx_power()` - Set transmission power
 - `set_radio_params()` - Set frequency, bandwidth, spreading factor, coding rate, and client repeat
-- `get_tuning_params()` - Get the rx delay base and airtime factor, each in thousandths
+- `get_tuning_params()` - Get the rx delay base and airtime factor
 - `set_path_hash_mode()` - Set the path hash size
 - `send_advert()` - Send advertisement
 - `get_channel()` / `set_channel()` - Get/set channel config

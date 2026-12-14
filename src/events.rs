@@ -628,15 +628,19 @@ pub struct PathDiscoveryResponseData {
     pub in_path: Vec<u8>,
 }
 
-/// The radio's tuning parameters, as the firmware sends them: each value is
-/// the firmware's float setting multiplied by 1000
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The radio's tuning parameters, as the firmware holds them: two floats
+/// with no unit
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TuningParams {
-    /// Base of the delay the radio holds a received flood packet for, in
-    /// thousandths; a weaker signal waits longer, and 0 turns the delay off
-    pub rx_delay_base: u32,
-    /// Airtime budget factor, in thousandths (1000 means a factor of 1.0)
-    pub airtime_factor: u32,
+    /// Base of the power the firmware uses to delay a received flood packet:
+    /// it waits `(rx_delay_base ^ (0.85 - score) - 1)` times the packet's
+    /// airtime, so a weaker signal waits longer. 0 turns the delay off. The
+    /// firmware limits a stored value to 0 to 20 when it starts.
+    pub rx_delay_base: f32,
+    /// Airtime budget factor: the radio transmits for at most
+    /// `1 / (1 + airtime_factor)` of the time. The firmware limits a stored
+    /// value to 0 to 9 when it starts.
+    pub airtime_factor: f32,
 }
 
 /// The path a contact's last advert arrived by, from the radio's recent-advert table

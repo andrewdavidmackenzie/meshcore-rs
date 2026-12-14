@@ -1682,14 +1682,19 @@ const TUNING_RX_DELAY_BASE_OFFSET: usize = 0;
 /// Offset of the airtime factor.
 const TUNING_AIRTIME_FACTOR_OFFSET: usize = 4;
 
+/// The firmware sends each tuning param as its float setting times this.
+const TUNING_PARAM_SCALE: f32 = 1000.0;
+
 /// Parse a [`TuningParams`] from a `PacketType::TuningParams` payload.
 ///
-/// Format: [rx_delay_base: u32][airtime_factor: u32], both little-endian.
-/// Returns an error if the payload is too short.
+/// Format: [rx_delay_base: u32][airtime_factor: u32], both little-endian,
+/// each in thousandths. Returns an error if the payload is too short.
 pub fn parse_tuning_params(payload: &[u8]) -> Result<TuningParams> {
+    let rx_delay_base = read_u32_le(payload, TUNING_RX_DELAY_BASE_OFFSET)?;
+    let airtime_factor = read_u32_le(payload, TUNING_AIRTIME_FACTOR_OFFSET)?;
     Ok(TuningParams {
-        rx_delay_base: read_u32_le(payload, TUNING_RX_DELAY_BASE_OFFSET)?,
-        airtime_factor: read_u32_le(payload, TUNING_AIRTIME_FACTOR_OFFSET)?,
+        rx_delay_base: rx_delay_base as f32 / TUNING_PARAM_SCALE,
+        airtime_factor: airtime_factor as f32 / TUNING_PARAM_SCALE,
     })
 }
 
@@ -3498,8 +3503,8 @@ mod tests {
         let mut data = 1_500u32.to_le_bytes().to_vec();
         data.extend_from_slice(&2_000u32.to_le_bytes());
         let want = TuningParams {
-            rx_delay_base: 1_500,
-            airtime_factor: 2_000,
+            rx_delay_base: 1.5,
+            airtime_factor: 2.0,
         };
         assert_eq!(parse_tuning_params(&data).unwrap(), want);
     }

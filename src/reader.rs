@@ -2840,8 +2840,8 @@ mod tests {
         assert_eq!(event.event_type, EventType::TuningParams);
         match event.payload {
             EventPayload::TuningParams(params) => {
-                assert_eq!(params.rx_delay_base, 1_500);
-                assert_eq!(params.airtime_factor, 2_000);
+                assert_eq!(params.rx_delay_base, 1.5);
+                assert_eq!(params.airtime_factor, 2.0);
             }
             _ => panic!("Expected TuningParams payload"),
         }
