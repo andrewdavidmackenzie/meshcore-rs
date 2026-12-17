@@ -337,7 +337,7 @@ pub fn parse_self_info(data: &[u8]) -> Result<SelfInfo> {
             read_string(
                 data,
                 SELF_INFO_NAME_OFFSET,
-                data.len().checked_sub(SELF_INFO_NAME_OFFSET).unwrap_or(0),
+                data.len().saturating_sub(SELF_INFO_NAME_OFFSET),
             )
         } else {
             String::new()
