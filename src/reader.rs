@@ -457,6 +457,13 @@ impl MessageReader {
                 self.dispatcher.emit(event).await;
             }
 
+            PacketType::TuningParams => {
+                let params = parse_tuning_params(payload)?;
+                let event =
+                    MeshCoreEvent::new(EventType::TuningParams, EventPayload::TuningParams(params));
+                self.dispatcher.emit(event).await;
+            }
+
             PacketType::Stats => {
                 let stats = parse_stats(payload)?;
                 let event_type = match stats.category {
@@ -2811,6 +2818,41 @@ mod tests {
 
         // Too short for PathDiscoveryResponse
         let data = vec![PacketType::PathDiscoveryResponse as u8, 0x00, 0x01];
+        assert!(reader.handle_rx(data).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_handle_rx_tuning_params() {
+        let (reader, dispatcher) = create_reader();
+        let mut receiver = dispatcher.receiver();
+
+        let mut data = vec![PacketType::TuningParams as u8];
+        data.extend_from_slice(&1_500u32.to_le_bytes()); // rx_delay_base
+        data.extend_from_slice(&2_000u32.to_le_bytes()); // airtime_factor
+
+        reader.handle_rx(data).await.unwrap();
+
+        let event = tokio::time::timeout(Duration::from_millis(100), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(event.event_type, EventType::TuningParams);
+        match event.payload {
+            EventPayload::TuningParams(params) => {
+                assert_eq!(params.rx_delay_base, 1.5);
+                assert_eq!(params.airtime_factor, 2.0);
+            }
+            _ => panic!("Expected TuningParams payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_rx_tuning_params_too_short() {
+        let (reader, _dispatcher) = create_reader();
+
+        // One byte short of the two u32 fields
+        let data = vec![PacketType::TuningParams as u8, 0, 0, 0, 0, 0, 0, 0];
         assert!(reader.handle_rx(data).await.is_err());
     }
 

@@ -38,6 +38,7 @@ pub enum EventType {
     CurrentTime,
     PrivateKey,
     CustomVars,
+    TuningParams,
     ChannelInfo,
     StatsCore,
     StatsRadio,
@@ -126,6 +127,8 @@ pub enum EventPayload {
     ChannelInfo(ChannelInfoData),
     /// Custom variables
     CustomVars(HashMap<String, String>),
+    /// Radio tuning parameters
+    TuningParams(TuningParams),
     /// Private key (64 bytes)
     PrivateKey([u8; 64]),
     /// Signature data
@@ -623,6 +626,21 @@ pub struct PathDiscoveryResponseData {
     pub in_path_hash_len: u8,
     /// Inbound path hashes
     pub in_path: Vec<u8>,
+}
+
+/// The radio's tuning parameters, as the firmware holds them: two floats
+/// with no unit
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuningParams {
+    /// Base of the power the firmware uses to delay a received flood packet:
+    /// it waits `(rx_delay_base ^ (0.85 - score) - 1)` times the packet's
+    /// airtime, so a weaker signal waits longer. 0 turns the delay off. The
+    /// firmware limits a stored value to 0 to 20 when it starts.
+    pub rx_delay_base: f32,
+    /// Airtime budget factor: the radio transmits for at most
+    /// `1 / (1 + airtime_factor)` of the time. The firmware limits a stored
+    /// value to 0 to 9 when it starts.
+    pub airtime_factor: f32,
 }
 
 /// The path a contact's last advert arrived by, from the radio's recent-advert table
