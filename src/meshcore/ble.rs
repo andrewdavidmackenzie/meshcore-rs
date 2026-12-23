@@ -233,7 +233,8 @@ impl MeshCore {
         target_peripheral.ok_or_else(|| Error::connection("MeshCore device not found"))
     }
 
-    /// This method connects to a MeshCore radio by BTLE device name
+    /// This method connects to a MeshCore radio by BTLE device name, mac
+    /// address or btleplug peripheral id.
     /// `peripheral_scan_timeout` an optional timeout for how long [MeshCore::find_peripheral]
     /// scans for a peripheral the adapter does not already know
     pub async fn ble_connect(
