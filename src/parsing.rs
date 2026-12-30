@@ -378,7 +378,7 @@ struct FirmwareParameter {
 
 impl FirmwareParameter {
     const fn end(self) -> usize {
-        self.offset + self.len
+        self.offset.saturating_add(self.len)
     }
 
     fn get(self, data: &[u8], version: u8) -> Option<&[u8]> {
