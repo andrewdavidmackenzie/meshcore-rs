@@ -15,12 +15,17 @@ on:
 
 jobs:
   analyze:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get -y install libdbus-1-dev pkg-config
 
       - name: Build project (debug mode for DWARF info)
         run: cargo build
