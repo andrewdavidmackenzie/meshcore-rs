@@ -10,8 +10,8 @@ use crate::packets::BinaryReqType;
 use crate::parsing::{hex_decode, hex_encode, to_microdegrees};
 use crate::reader::MessageReader;
 use crate::{
-    Error, PublicKey, Result, CHANNEL_NAME_LEN, CHANNEL_SECRET_LEN, CMD_APP_START_HEADER_LEN,
-    MAX_APP_NAME_LEN, MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
+    DeviceError, Error, PublicKey, Result, CHANNEL_NAME_LEN, CHANNEL_SECRET_LEN,
+    CMD_APP_START_HEADER_LEN, MAX_APP_NAME_LEN, MAX_CHANNEL_DATA_LEN, MAX_PATH_LEN, PUBLIC_KEY_LEN,
 };
 
 /// Default command timeout
@@ -206,8 +206,8 @@ pub struct CommandHandler {
 /// Convert the payload of an `Error` event into `Error::Device`
 fn device_error<T>(payload: EventPayload) -> Result<T> {
     match payload {
-        EventPayload::String(msg) => Err(Error::device(msg)),
-        _ => Err(Error::device("Unknown error")),
+        EventPayload::DeviceError(code) => Err(code.into()),
+        _ => Err(DeviceError::Unspecified.into()),
     }
 }
 
@@ -1187,10 +1187,7 @@ impl CommandHandler {
             .await?;
 
         if event.event_type == EventType::Error {
-            return match event.payload {
-                EventPayload::String(error_message) => Err(Error::protocol(error_message)),
-                _ => Err(Error::protocol("Unexpected response to send_msg")),
-            };
+            return device_error(event.payload);
         }
 
         match event.payload {
@@ -1848,7 +1845,9 @@ mod tests {
         let (handler, mut rx, dispatcher) = create_test_handler();
         tokio::spawn(async move {
             rx.recv().await.unwrap();
-            dispatcher.emit(MeshCoreEvent::error("code 2")).await;
+            dispatcher
+                .emit(MeshCoreEvent::error(DeviceError::NotFound))
+                .await;
         });
         handler
     }
@@ -1959,7 +1958,9 @@ mod tests {
         // Emit an error event
         tokio::spawn(async move {
             tokio::time::sleep(PAUSE).await;
-            dispatcher.emit(MeshCoreEvent::error("test")).await;
+            dispatcher
+                .emit(MeshCoreEvent::error(DeviceError::NotFound))
+                .await;
         });
 
         let result = handler
@@ -1993,7 +1994,7 @@ mod tests {
         tokio::spawn(async move {
             let _sent = rx.recv().await;
             dispatcher_clone
-                .emit(MeshCoreEvent::error("device busy"))
+                .emit(MeshCoreEvent::error(DeviceError::BadState))
                 .await;
         });
 
@@ -2198,15 +2199,17 @@ mod tests {
 
         tokio::spawn(async move {
             rx.recv().await.unwrap();
-            dispatcher.emit(MeshCoreEvent::error("Bad name")).await;
+            dispatcher
+                .emit(MeshCoreEvent::error(DeviceError::IllegalArgument))
+                .await;
         });
 
         let result = timeout(Duration::from_secs(2), handler.set_name("MyNode"))
             .await
             .expect("setter should not wait for the default timeout");
         match result {
-            Err(Error::Device(msg)) => assert_eq!(msg, "Bad name"),
-            other => panic!("expected Err(Error::Device(\"Bad name\")), got {other:?}"),
+            Err(Error::Device(code)) => assert_eq!(code, DeviceError::IllegalArgument),
+            other => panic!("expected Err(Error::Device(IllegalArgument)), got {other:?}"),
         }
     }
 
@@ -2331,9 +2334,9 @@ mod tests {
     #[tokio::test]
     async fn get_contact_by_key_not_found() {
         let (handler, rx, dispatcher) = create_test_handler();
-        let _frames = answer(rx, dispatcher, MeshCoreEvent::error("\u{2}"));
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::NotFound));
         let r = handler.get_contact_by_key(&KEY).await;
-        assert_matches!(r, Err(Error::Device(m)) if m == "\u{2}");
+        assert_matches!(r, Err(Error::Device(DeviceError::NotFound)));
     }
 
     #[tokio::test]
@@ -2374,9 +2377,9 @@ mod tests {
     #[tokio::test]
     async fn send_keep_alive_returns_the_error_frame() {
         let (handler, rx, dispatcher) = create_test_handler();
-        let _frames = answer(rx, dispatcher, MeshCoreEvent::error("code 2"));
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::NotFound));
         let r = handler.send_keep_alive(&KEY[..], STOP_PUSHES).await;
-        assert_matches!(r, Err(Error::Device(m)) if m == "code 2");
+        assert_matches!(r, Err(Error::Device(m)) if m == DeviceError::NotFound);
     }
 
     #[tokio::test]
@@ -2433,9 +2436,9 @@ mod tests {
     #[tokio::test]
     async fn get_advert_path_not_found() {
         let (handler, rx, dispatcher) = create_test_handler();
-        let _frames = answer(rx, dispatcher, MeshCoreEvent::error("\u{2}"));
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::NotFound));
         let r = handler.get_advert_path(&KEY).await;
-        assert_matches!(r, Err(Error::Device(m)) if m == "\u{2}");
+        assert_matches!(r, Err(Error::Device(m)) if m == DeviceError::NotFound);
     }
 
     #[tokio::test]
@@ -2486,8 +2489,8 @@ mod tests {
     #[tokio::test]
     async fn setters_return_device_errors() {
         let (handler, rx, dispatcher) = create_test_handler();
-        let _frames = answer(rx, dispatcher, MeshCoreEvent::error("bad"));
-        let bad = |r: Result<()>| matches!(r, Err(Error::Device(m)) if m == "bad");
+        let _frames = answer(rx, dispatcher, MeshCoreEvent::error(DeviceError::TableFull));
+        let bad = |r: Result<()>| matches!(r, Err(Error::Device(DeviceError::TableFull)));
 
         assert!(bad(handler.set_time(1).await.map(drop)));
         assert!(bad(handler.set_name("n").await.map(drop)));
@@ -2524,7 +2527,7 @@ mod tests {
     }
 
     // The firmware's error frame carries a numeric code, which must reach the
-    // caller as a number rather than as a raw control byte.
+    // caller as a DeviceError rather than as a raw control byte.
     #[tokio::test]
     async fn add_contact_reports_device_error_code() {
         let (handler, mut rx, dispatcher) = create_test_handler();
@@ -2542,14 +2545,15 @@ mod tests {
             .await
             .expect("add_contact should not wait for the default timeout");
         match result {
-            Err(Error::Device(msg)) => {
+            Err(err @ Error::Device(DeviceError::TableFull)) => {
+                let msg = err.to_string();
                 assert!(
                     !msg.chars().any(char::is_control),
                     "control character in {msg:?}"
                 );
-                assert_eq!(msg, "code 3");
+                assert_eq!(msg, "Device error: table full (code 3)");
             }
-            other => panic!("expected Err(Error::Device(\"code 3\")), got {other:?}"),
+            other => panic!("expected Err(Error::Device(TableFull)), got {other:?}"),
         }
     }
 
@@ -2719,12 +2723,12 @@ mod tests {
             // CMD_GET_STATS and replies with an error frame instead of a
             // Stats* event.
             dispatcher_clone
-                .emit(MeshCoreEvent::error("Unsupported command"))
+                .emit(MeshCoreEvent::error(DeviceError::UnsupportedCommand))
                 .await;
         });
 
         let result = handler.get_stats(StatsCategory::Core).await;
-        assert_matches!(result, Err(Error::Device(_)));
+        assert_matches!(result, Err(Error::Device(DeviceError::UnsupportedCommand)));
     }
 
     #[tokio::test]
@@ -3000,21 +3004,21 @@ mod tests {
     #[tokio::test]
     async fn test_get_channel_returns_the_error_frame() {
         let result = create_refusing_handler().get_channel(40).await;
-        assert_matches!(result, Err(Error::Device(msg)) if msg == "code 2");
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
     }
 
     #[tokio::test]
     async fn test_export_contact_returns_the_error_frame() {
         let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
         let result = create_refusing_handler().export_contact(Some(dest)).await;
-        assert_matches!(result, Err(Error::Device(msg)) if msg == "code 2");
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
     }
 
     #[tokio::test]
     async fn test_send_login_returns_the_error_frame() {
         let dest = vec![0xAAu8; PUBLIC_KEY_LEN];
         let result = create_refusing_handler().send_login(dest, "secret").await;
-        assert_matches!(result, Err(Error::Device(msg)) if msg == "code 2");
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
     }
 
     #[tokio::test]
@@ -3023,7 +3027,7 @@ mod tests {
         let result = create_refusing_handler()
             .send_binary_req(dest, BinaryReqType::Status)
             .await;
-        assert_matches!(result, Err(Error::Device(msg)) if msg == "code 2");
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
     }
 
     #[tokio::test]
@@ -3032,7 +3036,7 @@ mod tests {
         let result = create_refusing_handler()
             .request_neighbours(dest, 8, 0)
             .await;
-        assert_matches!(result, Err(Error::Device(msg)) if msg == "code 2");
+        assert_matches!(result, Err(Error::Device(msg)) if msg == DeviceError::NotFound);
     }
 
     #[tokio::test]
@@ -3223,14 +3227,14 @@ mod tests {
             // CMD_GET_AUTOADD_CONFIG and replies with an error frame
             // (ERR_CODE_UNSUPPORTED_CMD) instead of AutoAddConfig.
             dispatcher_clone
-                .emit(MeshCoreEvent::error("Unsupported command"))
+                .emit(MeshCoreEvent::error(DeviceError::UnsupportedCommand))
                 .await;
         });
 
         let result = handler.get_autoadd_config().await;
         match result {
-            Err(Error::Device(msg)) => assert_eq!(msg, "Unsupported command"),
-            other => panic!("expected Err(Error::Device(\"Unsupported command\")), got {other:?}"),
+            Err(Error::Device(code)) => assert_eq!(code, DeviceError::UnsupportedCommand),
+            other => panic!("expected Err(Error::Device(UnsupportedCommand)), got {other:?}"),
         }
     }
 
@@ -3286,14 +3290,14 @@ mod tests {
             // CMD_SET_AUTOADD_CONFIG and replies with an error frame
             // (ERR_CODE_UNSUPPORTED_CMD) instead of Ok.
             dispatcher_clone
-                .emit(MeshCoreEvent::error("Unsupported command"))
+                .emit(MeshCoreEvent::error(DeviceError::UnsupportedCommand))
                 .await;
         });
 
         let result = handler.set_autoadd_config(0, None).await;
         match result {
-            Err(Error::Device(msg)) => assert_eq!(msg, "Unsupported command"),
-            other => panic!("expected Err(Error::Device(\"Unsupported command\")), got {other:?}"),
+            Err(Error::Device(code)) => assert_eq!(code, DeviceError::UnsupportedCommand),
+            other => panic!("expected Err(Error::Device(UnsupportedCommand)), got {other:?}"),
         }
     }
 
@@ -3315,8 +3319,8 @@ mod tests {
 
         let result = handler.set_autoadd_config(0, None).await;
         match result {
-            Err(Error::Device(msg)) => assert_eq!(msg, "Unknown error"),
-            other => panic!("expected Err(Error::Device(\"Unknown error\")), got {other:?}"),
+            Err(Error::Device(code)) => assert_eq!(code, DeviceError::Unspecified),
+            other => panic!("expected Err(Error::Device(Unspecified)), got {other:?}"),
         }
     }
 
