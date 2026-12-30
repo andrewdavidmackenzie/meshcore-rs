@@ -238,11 +238,11 @@ impl MessageReader {
     /// Dispatch a `PacketType::ControlData` payload, returning the
     /// appropriate [`MeshCoreEvent`].
     fn dispatch_control_data(payload: &[u8]) -> Result<MeshCoreEvent> {
-        if payload.is_empty() {
+        let Some(&control_type) = payload.first() else {
             return Err(Error::protocol("ControlData payload too short"));
-        }
+        };
 
-        let control_type = ControlType::from(payload[0]);
+        let control_type = ControlType::from(control_type);
         let event = match control_type {
             ControlType::NodeDiscoverResp => {
                 let entries = parse_discover_response(&payload[1..]);
